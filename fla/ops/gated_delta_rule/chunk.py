@@ -174,6 +174,7 @@ def chunk_gated_delta_rule_bwd(
             state_v_first=state_v_first,
             chunk_size=chunk_size,
         )
+        del u
     dv = chunk_bwd_dv_local(
         q=q,
         k=k,
@@ -235,6 +236,7 @@ def chunk_gated_delta_rule_bwd(
         state_v_first=state_v_first,
         chunk_size=chunk_size,
     )
+    del w, h, v_new, dh
     dk2, dv, db, dg2 = prepare_wy_repr_bwd(
         k=k,
         v=v,

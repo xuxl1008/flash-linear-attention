@@ -1027,7 +1027,8 @@ def prepare_wy_repr_bwd_npu(
     dg_arg = dg if use_g else beta
     dA_scr = torch.empty_like(A, dtype=torch.float32)
     dA_mid = torch.empty_like(A, dtype=torch.float32)
-    dA_out = torch.empty_like(A, dtype=torch.float32)
+    # dot1 consumes dA_scr before dot2 writes its result on the same stream.
+    dA_out = dA_scr
 
     mask_dma = need_dma_mask(T, BT, K, BK, V, BV, is_varlen, cu_seqlens)
     mask_fin = need_dma_mask(T, BT, K, BK_FIN, K, BK_FIN, is_varlen, cu_seqlens)
@@ -1059,6 +1060,7 @@ def prepare_wy_repr_bwd_npu(
         prepare_wy_repr_bwd_da_mask_dot1_npu,
         NT=NT,
         bh_total=B * HV,
+        compile_kwargs=ascend_compile_kwargs(),
         kernel_kwargs=dict(
             A=A, dA_scr=dA_scr, dA_mid=dA_mid,
             HV=HV, MASK_DMA=mask_time,
@@ -1069,17 +1071,20 @@ def prepare_wy_repr_bwd_npu(
         prepare_wy_repr_bwd_da_dot2_npu,
         NT=NT,
         bh_total=B * HV,
+        compile_kwargs=ascend_compile_kwargs(),
         kernel_kwargs=dict(
             A=A, dA_mid=dA_mid, dA_out=dA_out,
             HV=HV, MASK_DMA=mask_time,
             **base,
         ),
     )
+    del dA_mid
     if use_g:
         launch_wy_kernel(
             prepare_wy_repr_bwd_da_gate_npu,
             NT=NT,
             bh_total=B * HV,
+            compile_kwargs=ascend_compile_kwargs(),
             kernel_kwargs=dict(
                 g=g_gate, dA_out=dA_out,
                 HV=HV, G_T_CONTIG=g_t_contig,

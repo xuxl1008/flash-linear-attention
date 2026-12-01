@@ -211,6 +211,7 @@ def test_fused_recurrent_default_beta_gva():
             (2, 256, 2, 4, 64, 1, 1, 0, False, torch.float16),
             (2, 512, 2, 8, 64, 1, 0.1, 0, True, torch.float16),
             (2, 1024, 4, 8, 128, 0.1, 1, 0, False, torch.float16),
+            (2, 257, 4, 12, 128, 0.1, 1, 0, True, torch.bfloat16),
         ]
     ],
 )

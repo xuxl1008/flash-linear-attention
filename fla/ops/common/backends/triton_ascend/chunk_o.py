@@ -1872,6 +1872,10 @@ def chunk_bwd_dqkwg_npu(
             },
         )
 
+    # release expanded gradients before allocating the compact GVA reductions.
+    del dqkwg_kwargs
+    if not use_full:
+        del dq_f32, dk_f32
     if H != HV:
         dq = dq.view(B, T, H, HV // H, K).sum(3)
         dk = dk.view(B, T, H, HV // H, K).sum(3)
