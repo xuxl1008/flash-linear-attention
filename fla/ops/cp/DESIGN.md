@@ -1,6 +1,6 @@
 # Sparse summary exchange and state reuse for linear attention
 
-This change has two workstreams on Ascend: sparse summary exchange and checkpoint entry reuse; optional received forward transitions for KDA/Gated DeltaNet G-only backward AllGather. Existing local attention kernels and default AllGather behavior remain the reference.
+This change has two workstreams on Ascend: sparse summary exchange and checkpoint entry reuse; optional received forward transitions for KDA/Gated DeltaNet G-only backward AllGather or sparse AllToAllV. Existing local attention kernels and default AllGather behavior remain the reference.
 
 ## Status and scope
 
@@ -63,7 +63,7 @@ All ranks participate in an active collective, including locally empty participa
 
 For summary size Q, receive storage changes from P*Q to nrecv*Q. Sparse exchange also allocates nsend*Q outgoing storage and may copy one summary for several consumers. A long document spanning every rank can favor AllGather; sparse routing is intended for distributions with fewer relevant edges. Logical tensor bytes are not physical link traffic or measured peak memory.
 
-The current sparse path transports complete S/M or G/N summaries. It does not change endpoint transition production or the merge's zero-state arithmetic.
+Without transition caching, the sparse path transports complete S/M or G/N summaries. It does not change endpoint transition production or the merge's zero-state arithmetic.
 
 ## Backward-summary production
 
@@ -81,11 +81,11 @@ For H96 and K=V128, one FP32 entry is 6 MiB per live CP call. This is independen
 
 ## Optional forward-transition reuse
 
-Set cache_transitions=True in build_cp_context for KDA or GDN on Triton-Ascend. The default is False. The option requires eager contiguous AllGather; sparse exchange, zigzag, graph capture, and callers that cannot save the transitions are rejected.
+Set cache_transitions=True in build_cp_context for KDA or GDN on Triton-Ascend. The default is False. The option requires eager contiguous AllGather or sparse AllToAllV; zigzag, graph capture, and callers that cannot save the transitions are rejected.
 
 Forward AllGather already receives every rank's local M. Retain a compact copy of only the successor matrices needed by this invocation's backward scan, and release the gathered S storage. These are original local maps, not one globally composed matrix.
 
-Backward then produces G only, AllGathers G, and reads G and the cached forward maps as separate inputs:
+Backward then produces G only, exchanges G, and reads G and the cached forward maps as separate inputs:
 
 ~~~text
 D = 0
@@ -95,11 +95,13 @@ for j in reversed(relevant_successors):
 
 The native Ascend merge reads the two inputs directly, without materializing N or repacking G/N. Independent forward/reverse floating-point chains still require numerical qualification. Interior ranks in this successor interval contain one continuing document. Only the last successor may have different head/tail documents; it is merged first with zero terminal gradient, so its M does not affect the result. Its G still describes the correct head window. This contract does not cover nonzero public final-state gradients.
 
-For K=V, backward collective input falls from G+N to G. Forward still communicates S+M, so this is a 50% reduction in backward logical input bytes and a 25% reduction across one forward/backward pair, not a promise of equal runtime reductions.
+For AllGather at K=V, backward collective input falls from G+N to G. Forward still communicates S+M, so this is a 50% reduction in backward logical input bytes and a 25% reduction across one forward/backward pair, not a promise of equal runtime reductions.
 
 For B1/H96/K128, retaining all P maps costs 6P MiB per invocation. Selecting only relevant successors bounds this by 6*(L_max-1) MiB, where L_max is the largest document rank span. The worst case remains O(P). Full forward AllGather still has O(P) temporary storage, and extracting a compact cache can temporarily coexist with the original gathered allocation. Memory qualification must include absolute allocated/reserved peaks and multiple live forward calls.
 
-The initial supported combination is AllGather plus the optional cache. Sparse AllToAllV forward receives predecessor maps, whereas backward needs successor maps. Reusing that receive buffer is insufficient. Supporting sparse transition caching would require a different transfer plan, potentially moving rather than reducing communication; it is outside this first integration. An unsupported combination must fail explicitly rather than silently switch protocols.
+With sparse AllToAllV, the same forward collective sends tail S/M to relevant successors and tail M to relevant predecessors. Flattened split sizes count elements because the two payloads differ in size. Source-rank ordering places received predecessor S/M before successor M; clone the latter into compact storage so the cache does not retain the forward prefix. Backward exchanges G using the original transposed routing plan, aligned with the cached M order. Locally inactive ranks still enter a globally active collective; a globally inactive plan skips both collectives and returns empty M.
+
+This reuses the same zero-terminal-gradient contract as AllGather. A terminal rank whose forward summary producer was skipped sends its initialized zero M; no endpoint entries are removed. Sparse forward logical input becomes E(A+2B), and backward becomes EA, where E is the number of routing edges, A is the size of S or G, and B is the size of M or N. Their total remains 2E(A+B), equal to uncached sparse exchange. The extra forward packing and compact cache clone are memory costs, not network savings.
 
 ## Cache ownership and replay integration
 

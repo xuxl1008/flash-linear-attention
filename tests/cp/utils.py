@@ -79,10 +79,16 @@ def check_summary_routes(context):
     else:
         plan = context.summary_exchange_plan
         assert gather.call_count == 0 and exchange.call_count == (2 if plan.active else 0)
+        forward_send, forward_recv = plan.send_counts, plan.recv_counts
+        if context.cache_transitions and plan.active:
+            _, heads, key_dim, value_dim = exchange.call_args_list[1].kwargs['input'].shape
+            sm_size, m_size = heads * key_dim * (value_dim + key_dim), heads * key_dim * key_dim
+            forward_send = [post * sm_size + pre * m_size for post, pre in zip(plan.send_counts, plan.recv_counts)]
+            forward_recv = [pre * sm_size + post * m_size for post, pre in zip(plan.send_counts, plan.recv_counts)]
         for call, send, recv in zip(
             exchange.call_args_list,
-            (plan.send_counts, plan.recv_counts),
-            (plan.recv_counts, plan.send_counts),
+            (forward_send, plan.recv_counts),
+            (forward_recv, plan.send_counts),
         ):
             assert call.kwargs['input_split_sizes'] == list(send)
             assert call.kwargs['output_split_sizes'] == list(recv)

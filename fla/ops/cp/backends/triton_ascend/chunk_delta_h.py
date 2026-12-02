@@ -16,7 +16,7 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from fla.ops.cp.comm import all_gather_into_tensor, exchange_cp_summaries
+from fla.ops.cp.comm import all_gather_into_tensor, exchange_cp_summaries, exchange_cp_summaries_with_transitions
 from fla.ops.cp.recompute import _cache_cp_entry
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, input_guard
@@ -832,8 +832,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
         raise NotImplementedError("Sparse summary exchange does not support graph replay.")
     if context.cache_transitions and not return_transitions:
         raise NotImplementedError("Transition caching must be consumed by the KDA/GDN autograd entry.")
-    if return_transitions and (use_graph or context.layout != 'contiguous' or context.summary_exchange != 'all_gather'):
-        raise NotImplementedError("Transition caching requires eager contiguous AllGather CP.")
+    if return_transitions and (use_graph or context.layout != 'contiguous'):
+        raise NotImplementedError("Transition caching requires eager contiguous CP.")
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
@@ -970,7 +970,10 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     # needs every rank, and host-side flags are frozen at capture
     if use_graph or not context.is_last_rank:
         launch_fwd(hm, cu_last)
-    ag_hm, rank = exchange_cp_summaries(inp=hm, context=context, forward=True)
+    if return_transitions and context.summary_exchange == 'alltoallv':
+        ag_hm, rank, transitions = exchange_cp_summaries_with_transitions(inp=hm, context=context)
+    else:
+        ag_hm, rank = exchange_cp_summaries(inp=hm, context=context, forward=True)
     # a zero num_ranks merge just re-stores the zeros initial_state[0] already holds
     if use_graph or not context.is_first_rank:
         merge_fwd(
@@ -981,10 +984,11 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
             use_graph,
         )
     if return_transitions:
-        # Clone the M columns so the cache cannot keep gathered S storage alive.
-        transitions = ag_hm[rank + 1:rank + 1 + context.post_num_ranks, ..., V:].clone(
-            memory_format=torch.contiguous_format,
-        )
+        if context.summary_exchange == 'all_gather':
+            # clone the M columns so the cache cannot keep gathered S storage alive.
+            transitions = ag_hm[rank + 1:rank + 1 + context.post_num_ranks, ..., V:].clone(
+                memory_format=torch.contiguous_format,
+            )
         return initial_state, transitions
     return initial_state
 

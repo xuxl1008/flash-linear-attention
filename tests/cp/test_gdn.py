@@ -257,3 +257,21 @@ def test_chunk_cached_transitions(run_distributed, lengths, state_v_first, check
         dtype=torch.bfloat16, state_v_first=state_v_first, checkpoint_entries=checkpoint_entries,
         cache_transitions=True,
     )
+
+
+@pytest.mark.parametrize(
+    ('lengths', 'state_v_first', 'checkpoint_entries'),
+    [
+        pytest.param([16384], False, False, id='long-chain'),
+        pytest.param([4097, 8190, 4097], True, True, id='reset-replay'),
+        pytest.param([4096, 8192, 4096], False, True, id='local-empty-replay'),
+        pytest.param([4096] * 4, False, True, id='global-empty-replay'),
+    ],
+)
+@pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP summary options")
+def test_chunk_sparse_cached_transitions(run_distributed, lengths, state_v_first, checkpoint_entries):
+    run_distributed(
+        worker=_run_chunk, world_size=4, H=4, Hq=2, D=128, lengths=lengths,
+        dtype=torch.bfloat16, state_v_first=state_v_first, checkpoint_entries=checkpoint_entries,
+        summary_exchange='alltoallv', cache_transitions=True,
+    )

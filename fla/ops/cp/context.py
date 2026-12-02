@@ -112,8 +112,8 @@ class FLACPContext:
             raise ValueError("summary_exchange must be 'all_gather' or 'alltoallv'.")
         if summary_exchange == 'alltoallv' and (layout != 'contiguous' or summary_exchange_plan is None):
             raise ValueError("Sparse summaries require a contiguous context built from global sequence boundaries.")
-        if cache_transitions and (layout != 'contiguous' or summary_exchange != 'all_gather'):
-            raise ValueError("Forward transition caching requires contiguous AllGather CP.")
+        if cache_transitions and layout != 'contiguous':
+            raise ValueError("Forward transition caching requires contiguous CP.")
         self.cache_transitions = cache_transitions
         self.summary_exchange = summary_exchange
         self.summary_exchange_plan = summary_exchange_plan
@@ -237,8 +237,8 @@ def get_cp_cu_seqlens(
         )
     part_len = total_tokens // num_parts
 
-    if cache_transitions and (layout != 'contiguous' or summary_exchange != 'all_gather'):
-        raise ValueError("Forward transition caching requires contiguous AllGather CP.")
+    if cache_transitions and layout != 'contiguous':
+        raise ValueError("Forward transition caching requires contiguous CP.")
     if layout == 'contiguous':
         cu_seqlens_local, pre_num_conv_tokens, pre_num_ranks, is_first_rank, post_num_ranks, is_last_rank = _interval_cp_meta(
             cu_seqlens_cpu=cu_seqlens_cpu,
@@ -354,7 +354,7 @@ def build_cp_context(
             Default: 'all_gather'.
         cache_transitions (bool, Optional):
             KDA/GDN on Triton-Ascend only: retain relevant received forward M tensors for G-only backward.
-            Requires eager contiguous AllGather. Default: False.
+            Requires eager contiguous CP. Default: False.
 
     Returns:
         FLACPContext:

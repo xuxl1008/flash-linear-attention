@@ -73,6 +73,42 @@ def exchange_cp_summaries(
     return received, num_recv if forward else -1
 
 
+def exchange_cp_summaries_with_transitions(
+    inp: torch.Tensor,
+    context: FLACPContext,
+) -> tuple[torch.Tensor, int, torch.Tensor]:
+    """Exchange predecessor S/M and successor M in one sparse forward collective.
+
+    Contiguous ranks receive S/M before M in source order. The compact M copy
+    releases the forward receive storage before backward.
+    """
+    plan = context.summary_exchange_plan
+    num_pre, num_post = sum(plan.recv_counts), sum(plan.send_counts)
+    key_dim = inp.shape[-2]
+    matrix_shape = (*inp.shape[:-1], key_dim)
+    summary_size = inp.numel()
+    matrix_size = inp[..., -key_dim:].numel()
+    send_counts = [post * summary_size + pre * matrix_size for post, pre in zip(plan.send_counts, plan.recv_counts)]
+    recv_counts = [pre * summary_size + post * matrix_size for post, pre in zip(plan.send_counts, plan.recv_counts)]
+    received = inp.new_empty(sum(recv_counts))
+    if plan.active:
+        # all predecessors precede all successors in the destination order.
+        parts = [inp[..., -key_dim:].reshape(-1)] * num_pre if num_pre else []
+        parts += [inp.reshape(-1)] * num_post
+        outgoing = torch.cat(parts) if parts else inp.new_empty(0)
+        dist.all_to_all_single(
+            output=received,
+            input=outgoing,
+            output_split_sizes=recv_counts,
+            input_split_sizes=send_counts,
+            group=context.group,
+        )
+    prefix_size = num_pre * summary_size
+    summaries = received[:prefix_size].view(num_pre, *inp.shape)
+    transitions = received[prefix_size:].view(num_post, *matrix_shape).clone()
+    return summaries, num_pre, transitions
+
+
 def all_reduce_sum(
     inp: torch.Tensor,
     group: ProcessGroup | None = None,

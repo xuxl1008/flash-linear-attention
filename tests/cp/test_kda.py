@@ -418,6 +418,8 @@ def test_chunk(
     [
         pytest.param(2, [4097, 4095], 'alltoallv', False, id='sparse-replay'),
         pytest.param(4, [16384], 'all_gather', True, id='cached-replay'),
+        pytest.param(4, [16384], 'alltoallv', True, id='sparse-cached-replay'),
+        pytest.param(4, [4097, 8190, 4097], 'alltoallv', True, id='sparse-cached-reset-replay'),
     ],
 )
 @pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP summary options")

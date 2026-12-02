@@ -168,6 +168,58 @@ def test_sparse_summary_exchange(offsets, world_size, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ('offsets', 'world_size'),
+    [
+        pytest.param([0, 20], 5, id='single-sequence'),
+        pytest.param([0, 9, 20], 4, id='head-tail-reset'),
+        pytest.param([0, 4, 8, 12, 16], 4, id='all-disconnected'),
+        pytest.param([0, 1, 7, 14, 28], 7, id='multiple-short-sequences'),
+        pytest.param([0, 4, 12, 16], 4, id='zero-count-participants'),
+    ],
+)
+def test_sparse_summary_exchange_with_transitions(offsets, world_size, monkeypatch):
+    torch.manual_seed(42)
+    summaries = torch.randn(world_size, 2, 3, 5, dtype=torch.float64)
+    matrices = summaries[..., 2:]
+    calls = []
+    for rank in range(world_size):
+        ctx = get_cp_cu_seqlens(
+            cu_seqlens=torch.tensor(offsets), world_size=world_size, rank=rank, group=object(),
+            summary_exchange='alltoallv', cache_transitions=True,
+        )
+        plan = ctx.summary_exchange_plan
+        predecessors = list(range(rank - ctx.pre_num_ranks, rank))
+        successors = list(range(rank + 1, rank + 1 + ctx.post_num_ranks))
+        sm_size, m_size = summaries[rank].numel(), matrices[rank].numel()
+        sends = [sm_size if peer in successors else m_size if peer in predecessors else 0 for peer in range(world_size)]
+        receives = [sm_size if peer in predecessors else m_size if peer in successors else 0 for peer in range(world_size)]
+
+        def exchange(output, input, output_split_sizes, input_split_sizes, group):
+            assert input_split_sizes == sends and output_split_sizes == receives
+            assert group is ctx.group
+            assert input.ndim == output.ndim == 1
+            sent = [matrices[rank].reshape(-1)] * len(predecessors) + [summaries[rank].reshape(-1)] * len(successors)
+            expected = torch.cat(sent) if sent else summaries.new_empty(0)
+            assert torch.equal(input, expected)
+            incoming = [summaries[peer].reshape(-1) for peer in predecessors]
+            incoming += [matrices[peer].reshape(-1) for peer in successors]
+            output.copy_(torch.cat(incoming) if incoming else summaries.new_empty(0))
+            calls.append(rank)
+
+        monkeypatch.setattr(comm.dist, 'all_to_all_single', exchange)
+        received, merge_rank, transitions = comm.exchange_cp_summaries_with_transitions(inp=summaries[rank], context=ctx)
+        assert merge_rank == len(predecessors)
+        assert torch.equal(received, summaries[predecessors])
+        assert torch.equal(transitions, matrices[successors])
+        assert transitions.is_contiguous()
+        assert transitions.untyped_storage().nbytes() == transitions.numel() * transitions.element_size()
+        received.fill_(float('nan'))
+        assert torch.isfinite(transitions).all()
+        assert ctx.copy_for_backward().cache_transitions
+    assert len(calls) == (world_size if plan.active else 0)
+
+
+@pytest.mark.parametrize(
     ('layout', 'summary_exchange'),
     [
         pytest.param('zigzag', 'alltoallv', id='sparse-zigzag'),
@@ -379,17 +431,24 @@ def test_cp_recompute_repeated_and_nested_replay(cp_checkpoint_case):
     checkpoint(case.region, x, use_reentrant=False, context_fn=case.context_fn).sum().backward()
 
 
-@pytest.mark.parametrize(('layout', 'exchange'), [('zigzag', 'all_gather'), ('contiguous', 'alltoallv')])
-def test_transition_cache_requires_contiguous_allgather(layout, exchange):
+def test_transition_cache_requires_contiguous():
     with pytest.raises(ValueError, match='transition caching'):
         get_cp_cu_seqlens(
             torch.tensor([0, 16]), world_size=4, rank=0,
-            layout=layout, summary_exchange=exchange, cache_transitions=True,
+            layout='zigzag', cache_transitions=True,
         )
 
 
-@pytest.mark.parametrize('route', ['unavailable', 'disabled', 'rejected'])
-@pytest.mark.parametrize('option', ['sparse', 'entry_replay', 'cache_flag', 'return_transitions', 'cached_transitions'])
+@pytest.mark.parametrize(
+    ('route', 'option'),
+    [
+        pytest.param('unavailable', 'sparse', id='missing-backend-sparse'),
+        pytest.param('disabled', 'entry_replay', id='disabled-backend-replay'),
+        pytest.param('rejected', 'cache_flag', id='rejected-backend-cache'),
+        pytest.param('unavailable', 'return_transitions', id='missing-backend-forward-m'),
+        pytest.param('disabled', 'cached_transitions', id='disabled-backend-backward-m'),
+    ],
+)
 def test_summary_options_reject_generic_fallback(route, option, monkeypatch):
     backend = backends.BaseBackend()
     monkeypatch.setattr(backend, 'is_available', lambda: route != 'unavailable')
