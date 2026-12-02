@@ -103,6 +103,7 @@ def exchange_cp_summaries_with_transitions(
             input_split_sizes=send_counts,
             group=context.group,
         )
+        del outgoing, parts
     prefix_size = num_pre * summary_size
     summaries = received[:prefix_size].view(num_pre, *inp.shape)
     transitions = received[prefix_size:].view(num_post, *matrix_shape).clone()
