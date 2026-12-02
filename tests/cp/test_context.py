@@ -107,6 +107,7 @@ def test_device_requirement(is_nvidia, is_npu, device_name, capability, supporte
         pytest.param([0, 9, 20], 4, id='head-tail-reset'),
         pytest.param([0, 4, 8, 12, 16], 4, id='all-disconnected'),
         pytest.param([0, 1, 7, 14, 20], 5, id='multiple-short-sequences'),
+        pytest.param([0, 4, 12, 16], 4, id='zero-count-participants'),
     ],
 )
 def test_sparse_summary_exchange(offsets, world_size, monkeypatch):
