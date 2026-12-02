@@ -210,6 +210,7 @@ def test_chunk_disable_recompute(run_distributed, lengths, H, D, Hq, state_v_fir
         pytest.param([4096, 4096, 4096, 4096], False, id='all-disconnected'),
     ],
 )
+@pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP summary options")
 def test_chunk_sparse_summary(run_distributed, lengths, state_v_first):
     run_distributed(
         worker=_run_chunk,
@@ -225,6 +226,7 @@ def test_chunk_sparse_summary(run_distributed, lengths, state_v_first):
 
 
 @pytest.mark.parametrize(('summary_exchange', 'state_v_first'), [('all_gather', False), ('alltoallv', True)])
+@pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP summary options")
 def test_chunk_checkpoint_entries(run_distributed, summary_exchange, state_v_first):
     run_distributed(
         worker=_run_chunk,
@@ -248,6 +250,7 @@ def test_chunk_checkpoint_entries(run_distributed, summary_exchange, state_v_fir
         pytest.param([4096] * 4, False, True, id='empty-replay'),
     ],
 )
+@pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP summary options")
 def test_chunk_cached_transitions(run_distributed, lengths, state_v_first, checkpoint_entries):
     run_distributed(
         worker=_run_chunk, world_size=4, H=4, Hq=2, D=128, lengths=lengths,

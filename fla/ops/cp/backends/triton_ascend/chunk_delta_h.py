@@ -16,7 +16,6 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from fla.ops.cp.chunk_merge import chunk_cp_merge
 from fla.ops.cp.comm import all_gather_into_tensor, exchange_cp_summaries
 from fla.ops.cp.recompute import _cache_cp_entry
 from fla.ops.utils.op import exp2
@@ -417,10 +416,13 @@ def merge_fwd_bwd_kernel_npu(
     STATE_V_FIRST: tl.constexpr = False,
     AFFINE_CHAIN_PRECISION: tl.constexpr = None,
     NUM_RANKS_ON_DEVICE: tl.constexpr = False,
+    cached_m=None,
+    CACHED_M: tl.constexpr = False,
 ):
     """Merge kernel for CP on NPU.
 
     Merges h/m matrices across ranks or sub-sequences.
+    CACHED_M reads compact backward G and applies separate forward M transposed.
     Grid: (V/BV, HV) for CP mode, (V/BV, NUM_SEQ_ENTRIES, HV) for intracard mode.
     """
     i_v = tl.program_id(0).to(tl.int64)
@@ -497,8 +499,9 @@ def merge_fwd_bwd_kernel_npu(
         else:
             num_ranks = pre_or_post_num_ranks.to(tl.int64)
         h += i_h * K * V
-        ag_hm += i_h * K * (K + V)
-        stride = HV * K * (K + V)
+        row_stride: tl.constexpr = V if CACHED_M else K + V
+        ag_hm += i_h * K * row_stride
+        stride = HV * K * row_stride
         if STATE_V_FIRST:
             b_h = tl.zeros([BV, BK], dtype=tl.float32)
         else:
@@ -508,9 +511,13 @@ def merge_fwd_bwd_kernel_npu(
                 cur_rank = rank - num_ranks + idx
             else:
                 cur_rank = rank + num_ranks - idx
-            p_ag_h = ag_hm + cur_rank * stride + o_k[:, None] * (K + V) + o_v[None, :]
+            p_ag_h = ag_hm + cur_rank * stride + o_k[:, None] * row_stride + o_v[None, :]
             b_ag_h = tl.load(p_ag_h, mask=m_k[:, None] & m_v[None, :], other=0.0)
-            p_ag_m = ag_hm + cur_rank * stride + V + o_k[:, None] * (K + V) + o_k[None, :]
+            if CACHED_M:
+                p_ag_m = cached_m + ((cur_rank - rank - 1) * HV + i_h) * K * K
+                p_ag_m += o_k[:, None] + o_k[None, :] * K
+            else:
+                p_ag_m = ag_hm + cur_rank * stride + V + o_k[:, None] * (K + V) + o_k[None, :]
             b_ag_m = tl.load(p_ag_m, mask=m_k[:, None] & m_k[None, :], other=0.0)
             if STATE_V_FIRST:
                 # a new accumulator keeps b_h in one address space on NPU.
@@ -1017,6 +1024,12 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     rank = dist.get_rank(context.group)
 
     B, T, H, K, V, HV = *q.shape, do.shape[-1], do.shape[2]
+    if cached_transitions is not None and (
+        cached_transitions.shape != (context.post_num_ranks, HV, K, K) or
+        not cached_transitions.is_contiguous() or cached_transitions.dtype != torch.float32 or
+        cached_transitions.device != q.device
+    ):
+        raise ValueError("Cached transitions must be contiguous FP32 successor maps on the input device.")
     BT = chunk_size
     assert K <= 256, "current kernel does not support head dimension being larger than 256."
     BK = triton.next_power_of_2(K)
@@ -1062,18 +1075,6 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
         )
 
     def merge_bwd(h, ag, num_ranks, merge_rank, h_seq_idx, num_ranks_on_device):
-        if cached_transitions is not None:
-            chunk_cp_merge(
-                h=h,
-                ag_hm=ag,
-                num_ranks=num_ranks,
-                rank=merge_rank,
-                state_v_first=state_v_first,
-                forward=False,
-                cached_transitions=cached_transitions,
-            )
-            return
-
         def grid(meta):
             return (triton.cdiv(V, meta['BV']), HV)
         merge_fwd_bwd_kernel_npu[grid](
@@ -1097,6 +1098,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
             STATE_V_FIRST=state_v_first,
             AFFINE_CHAIN_PRECISION=affine_precision,
             NUM_RANKS_ON_DEVICE=num_ranks_on_device,
+            cached_m=cached_transitions,
+            CACHED_M=cached_transitions is not None,
             **ascend_compile_kwargs(),
         )
 

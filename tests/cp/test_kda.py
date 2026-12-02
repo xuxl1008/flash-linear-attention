@@ -420,6 +420,7 @@ def test_chunk(
         pytest.param(4, [16384], 'all_gather', True, id='cached-replay'),
     ],
 )
+@pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP summary options")
 def test_chunk_summary_options(run_distributed, world_size, lengths, summary_exchange, cache_transitions):
     run_distributed(
         worker=_run_chunk, world_size=world_size, H=1, D=128, lengths=lengths,

@@ -59,8 +59,10 @@ def cp_recompute_context_fn():
     Replay preserves the selected backward policy, including optional transition
     caching; the real backward exchange still runs.
 
-    The initial contract is eager, contiguous packed CP with immutable context
-    metadata and identical calls/inputs on replay. Nested checkpoints inside these
+    Execution requires the Triton-Ascend CP backend. CPU metadata and simulated
+    lifecycle checks do not require an accelerator. The initial contract is eager,
+    contiguous packed CP with immutable context metadata and identical calls/inputs
+    on replay. Nested checkpoints inside these
     regions, graph capture/compile, and repeated backward with retain_graph are
     unsupported. Cached states are released after replay (including early-stop
     or exceptions), or when an unused checkpoint graph is discarded.

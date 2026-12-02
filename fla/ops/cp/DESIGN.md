@@ -1,17 +1,19 @@
 # Sparse summary exchange and state reuse for linear attention
 
-This PR has two workstreams for KDA and Gated DeltaNet: provide sparse summary exchange, backward-summary options, and checkpoint entry reuse; optionally retain received forward transitions for G-only backward AllGather. Existing local attention kernels and default AllGather behavior remain the reference.
+This change has two workstreams on Ascend: sparse summary exchange and checkpoint entry reuse; optional received forward transitions for KDA/Gated DeltaNet G-only backward AllGather. Existing local attention kernels and default AllGather behavior remain the reference.
 
 ## Status and scope
 
 | Capability | Status in the published code | Purpose |
 | --- | --- | --- |
 | AllGather with ordered fused merge | Retained default | Existing state exchange |
-| Contiguous TND AllToAllV | Implemented, opt-in | Route summaries only to document consumers |
-| Independent-window backward summaries | Implemented generic primitive | Batch windows on a separate sequence axis |
-| G-only backward summary | Implemented generic primitive | Omit transition programs when the caller has a qualified alternative |
-| Actual entry H0 reuse during checkpoint replay | Implemented, opt-in | Avoid replaying forward summary production and exchange |
-| Cached forward transitions plus G-only backward | Implemented, opt-in for KDA/GDN | Avoid regenerating N and exchanging it in backward AllGather |
+| Contiguous TND AllToAllV | Ascend only, opt-in | Route summaries only to document consumers |
+| Independent-window backward summaries | Deferred | Generic primitive remains unchanged |
+| G-only backward summary | Ascend transition-cache path only | Omit backward transition programs |
+| Actual entry H0 reuse during checkpoint replay | Ascend only, opt-in | Avoid replaying forward summary production and exchange |
+| Cached forward transitions plus G-only backward | Ascend only, opt-in for KDA/GDN | Avoid regenerating N and exchanging it in backward AllGather |
+
+Generic sparse execution, H0 replay, G-only backward, and separate-M merge are deferred. Generic defaults retain the existing full-summary AllGather path. The default preprocess rejects new options when dispatch is disabled, the Ascend backend is unavailable, or its verifier rejects the call. CPU metadata construction and simulated cache lifecycle remain device independent.
 
 State P2P, recursive doubling, Ulysses, head scheduling, grouped protocols, and an automatic planner are separate follow-ups, outside this PR. This PR does not expose them as callable options.
 
@@ -26,11 +28,11 @@ D_in  = G + N @ D_out
 
 S/G have shape [HV, K, V], and M/N have shape [HV, K, K]. Existing summary storage is [state | transition], with shape [HV, K, V+K]. Value-first state storage changes orientation, not the chronological order of the maps.
 
-The backend owns preparation, summary arithmetic, gate scaling, precision, and local backward. The exchange owns the ordered consumer relation and the lifetime of its buffers. The current default produces N independently; adding a G-only primitive does not change that default.
+The backend owns preparation, summary arithmetic, gate scaling, precision, and local backward. The exchange owns the ordered consumer relation and the lifetime of its buffers. The current default produces N independently; the Ascend transition-cache path does not change that default.
 
 For the same window, N equals the transpose of M in real arithmetic. Finite-precision forward and reverse chains can differ. In TND, a rank's forward tail and backward head can also belong to different documents. Reuse therefore needs a window/reset contract and independent-reference validation, rather than a transport silently substituting M.T.
 
-The implemented sparse high-level path uses one physical batch of contiguous packed tokens and equal token partitions across ranks. Document lengths may be unequal and need not be chunk aligned. Independent-window production does not by itself enable dense B>1 at the high-level CP entry. Zigzag and graph replay are rejected for the new sparse mode; their existing AllGather behavior is unchanged.
+The implemented sparse high-level path uses one physical batch of contiguous packed tokens and equal token partitions across ranks. Document lengths may be unequal and need not be chunk aligned. Dense B>1 at the high-level CP entry remains unsupported. Zigzag and graph replay are rejected for the new sparse mode; their existing AllGather behavior is unchanged.
 
 ## Execution structure
 
@@ -63,14 +65,9 @@ For summary size Q, receive storage changes from P*Q to nrecv*Q. Sparse exchange
 
 The current sparse path transports complete S/M or G/N summaries. It does not change endpoint transition production or the merge's zero-state arithmetic.
 
-## Backward-summary options
+## Backward-summary production
 
-The generic primitive supports two independent options:
-
-- Multi-window production adds a sequence axis, preserving dense samples or packed start/end windows without folding batch into heads.
-- G-only production omits N programs. It supports compact G storage or the documented full row stride.
-
-These options preserve the G recurrence. The transition cache selects G-only backward; multi-window production remains an explicit primitive option. In particular, generic summary production and the Ascend-specific preprocess are separate dispatch paths. Their layouts, gate conventions, and rounding must remain consistent when a consumer is connected.
+The Ascend preprocess omits backward N programs only when the invocation supplies cached forward transitions. G uses the existing recurrence and compact [HV, K, V] storage. The native Ascend merge consumes the separate M input. Generic backward production and merge retain their existing single-window full-summary APIs.
 
 ## Actual H0 reuse during checkpoint replay
 
@@ -78,13 +75,13 @@ Pass cp_recompute_context_fn as the context factory for non-reentrant PyTorch ch
 
 Each checkpoint invocation owns its entries, allowing multiple calls and in-flight regions. Replay checks call order, layout, and context metadata. Per-call offsets derived by operators such as GDP may be recreated; their layout is checked, while the owning context's offsets retain identity/version checks. Cached entries are cleared after replay, including checkpoint early-stop and exceptions, or when an unused graph is discarded. It does not validate arbitrary mutation of input contents or distinguish swapped calls with identical signatures.
 
-The supported scope is eager contiguous CP with immutable metadata and identical configuration across ranks. Nested cache scopes, compile/graph capture, and a second retained-graph replay are explicitly unsupported. Pass the factory itself, not a reused pair of contexts.
+The supported execution scope is eager contiguous CP on Triton-Ascend with immutable metadata and identical configuration across ranks. Nested cache scopes, compile/graph capture, and a second retained-graph replay are explicitly unsupported. Pass the factory itself, not a reused pair of contexts.
 
 For H96 and K=V128, one FP32 entry is 6 MiB per live CP call. This is independent of CP size and token length, but accumulates across layers and microbatches. It does not remove normal backward communication, convolution halo, or unrelated collectives.
 
 ## Optional forward-transition reuse
 
-Set cache_transitions=True in build_cp_context for KDA or GDN. The default is False. The option requires eager contiguous AllGather; sparse exchange, zigzag, graph capture, and callers that cannot save the transitions are rejected.
+Set cache_transitions=True in build_cp_context for KDA or GDN on Triton-Ascend. The default is False. The option requires eager contiguous AllGather; sparse exchange, zigzag, graph capture, and callers that cannot save the transitions are rejected.
 
 Forward AllGather already receives every rank's local M. Retain a compact copy of only the successor matrices needed by this invocation's backward scan, and release the gathered S storage. These are original local maps, not one globally composed matrix.
 
@@ -96,7 +93,7 @@ for j in reversed(relevant_successors):
     D = transpose(M[j]) @ D + G[j]
 ~~~
 
-The shared merge reads the two inputs directly, without materializing N or repacking G/N. Independent forward/reverse floating-point chains still require numerical qualification. Interior ranks in this successor interval contain one continuing document. Only the last successor may have different head/tail documents; it is merged first with zero terminal gradient, so its M does not affect the result. Its G still describes the correct head window. This contract does not cover nonzero public final-state gradients.
+The native Ascend merge reads the two inputs directly, without materializing N or repacking G/N. Independent forward/reverse floating-point chains still require numerical qualification. Interior ranks in this successor interval contain one continuing document. Only the last successor may have different head/tail documents; it is merged first with zero terminal gradient, so its M does not affect the result. Its G still describes the correct head window. This contract does not cover nonzero public final-state gradients.
 
 For K=V, backward collective input falls from G+N to G. Forward still communicates S+M, so this is a 50% reduction in backward logical input bytes and a 25% reduction across one forward/backward pair, not a promise of equal runtime reductions.
 
@@ -125,4 +122,4 @@ Cover long documents, head/tail resets, disconnected chains, globally and locall
 
 Measure complete core forward/backward at local4K/8K and CP4/8, including cache-copy cost. Report absolute allocated/reserved peaks and retained forward memory. Do not infer large-CP latency from reduced FLOPs or from a single local timing.
 
-The implementation has local Ascend/HCCL evidence; GPU/NCCL execution requires separate exact-revision validation. The PR description records the tested combinations and outstanding hardware coverage. Optional cache results must not be generalized to an untested model or large cluster.
+Local validation covers the Triton-Ascend/HCCL path, including packed resets, full-core gradients, and multiple in-flight checkpoint invocations. Host tests cover metadata and unsupported-dispatch behavior. GPU/NCCL support for the new options is deferred; shared autograd default-path changes still require GPU regression coverage. Optional cache results must not be generalized to an untested model or large cluster.

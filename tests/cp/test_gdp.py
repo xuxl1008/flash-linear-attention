@@ -150,7 +150,11 @@ def _run_chunk(
 
 @pytest.mark.parametrize(
     ('num_householder', 'checkpoint_entries'),
-    [(2, False), (3, False), (3, True)],
+    [
+        (2, False),
+        (3, False),
+        pytest.param(3, True, marks=pytest.mark.skipif(not IS_NPU, reason="requires Triton-Ascend CP entry replay")),
+    ],
     ids=['n2-ordinary', 'n3-ordinary', 'n3-derived-offset-replay'],
 )
 def test_chunk(run_distributed, num_householder: int, checkpoint_entries: bool) -> None:

@@ -16,16 +16,25 @@ from fla.backends import dispatch
 from fla.ops.cp.chunk_bwd import chunk_cp_bwd_dh
 from fla.ops.cp.chunk_fwd import chunk_cp_fwd_h
 from fla.ops.cp.chunk_merge import chunk_cp_merge
-from fla.ops.cp.comm import all_gather_into_tensor, exchange_cp_summaries
+from fla.ops.cp.comm import all_gather_into_tensor
 from fla.ops.cp.context import _check_cp_device
-from fla.ops.cp.recompute import _cache_cp_entry
+from fla.ops.cp.recompute import _ACTIVE_REPLAY
 
 if TYPE_CHECKING:
     from fla.ops.cp.context import FLACPContext
 
 
+def _check_default_cp_options(context: FLACPContext | None, *, transitions: bool) -> None:
+    if transitions or (context is not None and (
+        context.summary_exchange != 'all_gather' or context.cache_transitions or
+        (context.group is not None and _ACTIVE_REPLAY.get() is not None)
+    )):
+        raise NotImplementedError(
+            "Sparse CP summaries, CP entry replay, and cached transitions require the enabled Triton-Ascend CP backend."
+        )
+
+
 @dispatch('cp')
-@_cache_cp_entry
 def chunk_gated_delta_rule_fwd_h_pre_process(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -42,14 +51,9 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
     use_graph: bool = False,
     return_transitions: bool = False,
 ) -> torch.Tensor | None | tuple[torch.Tensor | None, torch.Tensor | None]:
+    _check_default_cp_options(context, transitions=return_transitions)
     if context is None or context.group is None:
-        return (initial_state, None) if return_transitions else initial_state
-    if context.summary_exchange == 'alltoallv' and use_graph:
-        raise NotImplementedError("Sparse summary exchange does not support graph replay.")
-    if context.cache_transitions and not return_transitions:
-        raise NotImplementedError("Transition caching must be consumed by the KDA/GDN autograd entry.")
-    if return_transitions and (use_graph or context.layout != 'contiguous' or context.summary_exchange != 'all_gather'):
-        raise NotImplementedError("Transition caching requires eager contiguous AllGather CP.")
+        return initial_state
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
@@ -131,7 +135,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
             cu_seqlens=cu_seqlens_last,
             chunk_size=chunk_size,
         )
-    ag_hm, rank = exchange_cp_summaries(inp=hm, context=context, forward=True)
+    ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
     # a zero-rank merge would only re-store the existing zeros
     if use_graph or not context.is_first_rank:
         chunk_cp_merge(
@@ -144,12 +148,6 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
             h_seq_idx=None,
             use_graph=use_graph,
         )
-    if return_transitions:
-        # Clone the M columns so the cache cannot keep gathered S storage alive.
-        transitions = ag_hm[rank + 1:rank + 1 + context.post_num_ranks, ..., V:].clone(
-            memory_format=torch.contiguous_format,
-        )
-        return initial_state, transitions
     return initial_state
 
 
@@ -173,14 +171,9 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
     use_graph: bool = False,
     cached_transitions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    _check_default_cp_options(context, transitions=cached_transitions is not None)
     if context is None or context.group is None:
         return dht, initial_state
-    if context.summary_exchange == 'alltoallv' and use_graph:
-        raise NotImplementedError("Sparse summary exchange does not support graph replay.")
-    if context.cache_transitions != (cached_transitions is not None):
-        raise ValueError("Backward must receive the transitions saved by this forward invocation.")
-    if cached_transitions is not None and use_graph:
-        raise NotImplementedError("Transition caching does not support graph replay.")
     assert dht is None, "When enable CP, the provided dht must be None."
     _check_cp_device(k.device)
     rank = dist.get_rank(group=context.group)
@@ -239,7 +232,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
                 )
         return dht, None
 
-    dhm = q.new_zeros(HV, K, V + K if cached_transitions is None else V, dtype=torch.float32)
+    dhm = q.new_zeros(HV, K, V + K, dtype=torch.float32)
     if state_v_first:
         dht = q.new_zeros(N, HV, V, K, dtype=torch.float32)
     else:
@@ -260,10 +253,9 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
             scale=scale,
             cu_seqlens=cu_seqlens[:2],
             chunk_size=chunk_size,
-            compute_m=cached_transitions is None,
         )
 
-    ag_dhm, rank = exchange_cp_summaries(inp=dhm, context=context, forward=False)
+    ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
 
     # a zero-rank merge would only re-store the existing zeros
     if use_graph or not context.is_last_rank:
@@ -284,7 +276,6 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
             forward=False,
             h_seq_idx=h_seq_idx,
             use_graph=use_graph,
-            cached_transitions=cached_transitions,
         )
 
     return dht, None

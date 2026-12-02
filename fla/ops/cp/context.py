@@ -349,10 +349,11 @@ def build_cp_context(
             In 'zigzag' mode, rank r receives intervals r and 2 * world_size - 1 - r,
             concatenated as [front; back]. Each interval contains T / (2 * world_size) tokens.
         summary_exchange (str, Optional):
-            'all_gather' or 'alltoallv'. Sparse exchange requires contiguous layout and no graph replay.
+            'all_gather' or 'alltoallv'. Sparse exchange requires the Triton-Ascend CP backend,
+            contiguous layout, and no graph replay. CPU metadata planning is supported.
             Default: 'all_gather'.
         cache_transitions (bool, Optional):
-            KDA/GDN only: retain relevant received forward M tensors for G-only backward.
+            KDA/GDN on Triton-Ascend only: retain relevant received forward M tensors for G-only backward.
             Requires eager contiguous AllGather. Default: False.
 
     Returns:

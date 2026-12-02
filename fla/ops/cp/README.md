@@ -80,6 +80,8 @@ Variable-length inputs start as global `cu_seqlens` **before** partitioning; `bu
 
 ## Sparse summary exchange
 
+Sparse summaries, checkpoint entry reuse, and received-transition caching currently require the Triton-Ascend CP backend. The generic GPU path keeps the existing AllGather behavior. Requests for these options fail explicitly if dispatch is disabled or no Ascend implementation accepts the call. CPU context construction and metadata/lifecycle tests remain supported.
+
 An optional `build_cp_context(..., summary_exchange="alltoallv")` context sends contiguous-layout summaries only to ranks that consume the same document. AllGather remains the default. The plan is derived from global sequence boundaries when building the CP context, without creating per-document process groups.
 
 Forward sends each rank's tail summary to its following consumers; backward reverses these edges for the head summary. Received summaries stay in source-rank order and use the existing merge arithmetic. Every rank participates when any document crosses a rank boundary, including ranks with zero local counts. An entirely disconnected plan skips the summary collective.
@@ -104,7 +106,7 @@ output = checkpoint(
 
 Enable this consistently across ranks. The first forward snapshots the actual entry state; replay recomputes local Prepare/attention but bypasses forward S/M production, exchange, and merge. The real backward still runs: it exchanges G/N by default, or G when received-transition caching is enabled. Convolution halo, Ulysses, and other collectives in the checkpoint region are unchanged.
 
-This opt-in interface supports eager contiguous packed CP with AllGather or sparse AllToAllV. Keep CP metadata immutable and the forward call order fixed, including deterministic replay of any random preprocessing. Pass the factory above for every invocation; do not reuse its returned context pair. Nested checkpoint regions, repeated backward with `retain_graph`, compile, and graph capture are unsupported. Replay exit (including early-stop or an exception) releases cached entries; discarding an unused graph also releases them.
+This opt-in interface supports eager contiguous packed CP on Triton-Ascend with AllGather or sparse AllToAllV. Keep CP metadata immutable and the forward call order fixed, including deterministic replay of any random preprocessing. Pass the factory above for every invocation; do not reuse its returned context pair. Nested checkpoint regions, repeated backward with `retain_graph`, compile, and graph capture are unsupported. Replay exit (including early-stop or an exception) releases cached entries; discarding an unused graph also releases them.
 
 Only the first local document's FP32 entry is retained, with independent storage. Its cost is `HV*K*V*4` bytes per cached CP call, summed over all calls in live checkpoint invocations, not proportional to local sequence length. This trades a small persistent snapshot for avoiding repeated forward state propagation; it is not a guarantee of lower single-layer peak memory.
 
@@ -440,20 +442,14 @@ At the time of writing, CP has been implemented and verified for **GDN**, **GDP*
 
 Context Parallel of Linear Attention was first introduced in [PR #691](https://github.com/fla-org/flash-linear-attention/pull/691), implemented by [Duyue MA](https://github.com/mdy666). It is also known as **KCP** (Kimi Context Parallel) internally at Moonshot AI. The implementation in this repository was independently contributed to FLA and is a separate codebase from the internal Moonshot implementation.
 
-### Optional backward-summary production
-
-The generic `chunk_cp_bwd_dh` primitive keeps its single-window, full-summary default. `multi_seqs=True` adds an independent window dimension: dense inputs produce one result per batch sample, and packed inputs use cumulative offsets or explicit `[start, end]` pairs. This does not fold batch into heads. Prepared chunk boundaries must match each selected window, and the output must be contiguous.
-
-`compute_m=False` produces only G. It accepts compact `[HV, K, V]` storage or the G columns of the full `[HV, K, V+K]` layout. With multiple windows, prepend the window dimension. The N columns are not written in state-only mode and must not be consumed by a subsequent merge. Empty windows produce zero G; full-summary mode also produces an identity N.
-
-These primitive options can be combined. Multi-window production remains explicit. The optional KDA/GDN transition cache below selects G-only production in both the generic and Ascend CP routes.
-
 ### Optional received-transition cache
 
-Pass `cache_transitions=True` to `build_cp_context` when using `chunk_kda` or `chunk_gated_delta_rule`. Each autograd call retains a compact copy of the relevant successor M matrices received by forward AllGather. Backward generates and gathers G only; merge reads G and M separately and applies M transpose. The saved matrices are original per-rank maps, not a merged global transition.
+Pass `cache_transitions=True` to `build_cp_context` when using `chunk_kda` or `chunk_gated_delta_rule` on Triton-Ascend. Each autograd call retains a compact copy of the relevant successor M matrices received by forward AllGather. Backward generates and gathers G only; the native Ascend merge reads G and M separately and applies M transpose. The saved matrices are original per-rank maps, not a merged global transition.
 
 The default remains `False`. This option requires eager contiguous AllGather; sparse AllToAllV, zigzag and graph replay are rejected. Forward still exchanges S/M. At K=V, backward logical input bytes are halved, but retained M storage grows with the document's rank span and accumulates across live calls. This is a time/memory trade-off, not a guaranteed peak-memory reduction. The high-level CP API still does not accept a public final-state gradient.
 
 It composes with `cp_recompute_context_fn`: the checkpoint scope preserves H0 and this call's M across replay, and the real backward still communicates G. Autograd owns the normal saved tensors; the reusable CP context does not own activations. Entry-cache replay supports one replay and rejects nested cache scopes or compile/graph capture.
 
 The [CP design](DESIGN.md) details the sequence/reset contract, numerical qualification and ownership. Other transport protocols are outside this change.
+
+Generic multi-window backward summaries, generic G-only production, and generic separate-M merge are deferred. The generic summary and merge primitives retain their existing APIs and full-summary arithmetic.

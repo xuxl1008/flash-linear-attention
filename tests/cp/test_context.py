@@ -7,13 +7,15 @@
 
 import gc
 import weakref
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-from fla.ops.cp import comm, context
+from fla import backends
+from fla.ops.cp import chunk_delta_h, comm, context
 from fla.ops.cp.context import build_cp_context, get_cp_cu_seqlens
 from fla.ops.cp.recompute import _cache_cp_entry, cp_recompute_context_fn
 
@@ -384,3 +386,60 @@ def test_transition_cache_requires_contiguous_allgather(layout, exchange):
             torch.tensor([0, 16]), world_size=4, rank=0,
             layout=layout, summary_exchange=exchange, cache_transitions=True,
         )
+
+
+@pytest.mark.parametrize('route', ['unavailable', 'disabled', 'rejected'])
+@pytest.mark.parametrize('option', ['sparse', 'entry_replay', 'cache_flag', 'return_transitions', 'cached_transitions'])
+def test_summary_options_reject_generic_fallback(route, option, monkeypatch):
+    backend = backends.BaseBackend()
+    monkeypatch.setattr(backend, 'is_available', lambda: route != 'unavailable')
+    monkeypatch.setattr(backend, 'is_enabled', lambda: route != 'disabled')
+    monkeypatch.setattr(backend, 'verify', lambda *args, **kwargs: (route != 'rejected', 'test verifier rejection'))
+    backend.implementation = lambda *args, **kwargs: None
+    registry = backends._get_operation_registry('cp')
+    monkeypatch.setattr(registry, '_backends', {'test': backend})
+    ctx = get_cp_cu_seqlens(
+        torch.tensor([0, 16]), world_size=2, rank=0, group=object(),
+        summary_exchange='alltoallv' if option == 'sparse' else 'all_gather',
+        cache_transitions=option == 'cache_flag',
+    )
+    tensor = torch.zeros(1)
+    entry = chunk_delta_h.chunk_gated_delta_rule_fwd_h_pre_process
+    arguments = dict(k=tensor, w=tensor, u=tensor, context=ctx)
+    if option == 'return_transitions':
+        arguments['return_transitions'] = True
+    elif option == 'cached_transitions':
+        entry = chunk_delta_h.chunk_gated_delta_rule_bwd_dhu_pre_process
+        arguments = dict(q=tensor, k=tensor, w=tensor, do=tensor, dv=tensor, context=ctx, cached_transitions=tensor)
+    scope = cp_recompute_context_fn()[0] if option == 'entry_replay' else nullcontext()
+    with scope, pytest.raises(NotImplementedError, match='enabled Triton-Ascend CP backend'):
+        entry(**arguments)
+
+
+def test_default_preprocess_preserves_no_cp_calls(monkeypatch):
+    registry = backends._get_operation_registry('cp')
+    monkeypatch.setattr(registry, '_backends', {})
+    tensor = torch.zeros(1)
+    assert chunk_delta_h.chunk_gated_delta_rule_fwd_h_pre_process(k=tensor, w=tensor, u=tensor, initial_state=tensor) is tensor
+    result = chunk_delta_h.chunk_gated_delta_rule_bwd_dhu_pre_process(
+        q=tensor, k=tensor, w=tensor, do=tensor, dv=tensor, dht=tensor, initial_state=tensor,
+    )
+    assert result[0] is tensor and result[1] is tensor
+
+
+def test_summary_options_reject_globally_disabled_dispatch(run_python):
+    run_python(
+        """
+        import torch
+        from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process
+
+        tensor = torch.zeros(1)
+        try:
+            chunk_gated_delta_rule_fwd_h_pre_process(k=tensor, w=tensor, u=tensor, return_transitions=True)
+        except NotImplementedError as error:
+            assert 'enabled Triton-Ascend CP backend' in str(error)
+        else:
+            raise AssertionError('disabled dispatch silently accepted CP transition caching')
+        """,
+        FLA_DISABLE_BACKEND_DISPATCH='1',
+    )
