@@ -259,3 +259,38 @@ def test_chunk_summary(T: int, H: int, HV: int, K: int, V: int, gate: str | None
     assert_close('M', ref_hm[..., V:], hm[..., V:], 1e-4)
     assert_close('dh', ref_dhm[..., :V], dhm[..., :V], 0.006)
     assert_close('dM', ref_dhm[..., V:], dhm[..., V:], 1e-4)
+
+
+@pytest.mark.parametrize(
+    ('gate', 'bos'),
+    [
+        pytest.param('scalar', 0, id='dense-gdn'),
+        pytest.param('scalar', 37, id='packed-gdn'),
+        pytest.param('vector', 0, id='dense-kda'),
+        pytest.param('vector', 37, id='packed-kda'),
+    ],
+)
+def test_chunk_bwd_state_only(gate, bos):
+    """Skipping dM preserves dh_local and leaves unused output columns untouched."""
+    torch.manual_seed(42)
+    T, H, HV, K, V, BT = 129, 2, 4, 128, 128, 64
+    q, k = (torch.randn(1, bos + T, H, K, device=device, dtype=torch.bfloat16) * 0.05 for _ in range(2))
+    w = torch.randn(1, bos + T, HV, K, device=device, dtype=torch.bfloat16) * 0.05
+    do, dv = (torch.randn(1, bos + T, HV, V, device=device, dtype=torch.bfloat16) for _ in range(2))
+    gates = torch.zeros(1, bos + T, HV, K if gate == 'vector' else 1, device=device)
+    for start in range(bos, bos + T, BT):
+        end = min(start + BT, bos + T)
+        gates[:, start:end] = (-0.05 * torch.rand_like(gates[:, start:end])).cumsum(1)
+    g, gk = (gates[..., 0], None) if gate == 'scalar' else (None, gates)
+    cu_seqlens = torch.tensor([bos, bos + T], device=device, dtype=torch.long) if bos else None
+    inputs = dict(q=q, k=k, w=w, do=do, dv=dv, g=g, gk=gk, scale=K ** -0.5, cu_seqlens=cu_seqlens, chunk_size=BT)
+    full = torch.full((HV, K, V + K), float('nan'), device=device)
+    packed = torch.full_like(full, float('nan'))
+    state = torch.full((HV, K, V), float('nan'), device=device)
+    chunk_cp_bwd_dh(**inputs, dhm=full)
+    chunk_cp_bwd_dh(**inputs, dhm=packed, compute_m=False)
+    chunk_cp_bwd_dh(**inputs, dhm=state, compute_m=False)
+    assert torch.isfinite(full).all() and torch.isfinite(state).all()
+    assert torch.isnan(packed[..., V:]).all()
+    torch.testing.assert_close(state, full[..., :V], rtol=0, atol=0)
+    torch.testing.assert_close(packed[..., :V], full[..., :V], rtol=0, atol=0)
