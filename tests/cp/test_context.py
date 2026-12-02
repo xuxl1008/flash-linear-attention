@@ -156,14 +156,7 @@ def test_sparse_summary_exchange(offsets, world_size, monkeypatch):
             monkeypatch.setattr(comm.dist, 'all_to_all_single', exchange)
             received, merge_rank = comm.exchange_cp_summaries(inp=summaries[rank], context=ctx, forward=forward)
             assert torch.equal(received, summaries[sources])
-            actual = torch.zeros(2, 3, 2, dtype=torch.float64)
-            expected = torch.zeros_like(actual)
-            count = len(sources)
-            for step, source in enumerate(sources if forward else sources[::-1]):
-                index = merge_rank - count + step if forward else merge_rank + count - step
-                actual = received[index, ..., 2:] @ actual + received[index, ..., :2]
-                expected = summaries[source, ..., 2:] @ expected + summaries[source, ..., :2]
-            assert torch.equal(actual, expected)
+            assert merge_rank == (len(sources) if forward else -1)
     assert len(calls) == (2 * world_size if active else 0)
 
 
@@ -220,20 +213,18 @@ def test_sparse_summary_exchange_with_transitions(offsets, world_size, monkeypat
 
 
 @pytest.mark.parametrize(
-    ('layout', 'summary_exchange'),
+    ('layout', 'summary_exchange', 'cache_transitions', 'error'),
     [
-        pytest.param('zigzag', 'alltoallv', id='sparse-zigzag'),
-        pytest.param('contiguous', 'invalid', id='unknown-exchange'),
+        pytest.param('zigzag', 'alltoallv', False, 'Sparse', id='sparse-zigzag'),
+        pytest.param('contiguous', 'invalid', False, 'summary', id='unknown-exchange'),
+        pytest.param('zigzag', 'all_gather', True, 'transition caching', id='cached-zigzag'),
     ],
 )
-def test_sparse_summary_exchange_invalid(layout, summary_exchange):
-    with pytest.raises(ValueError, match='summary|Sparse'):
+def test_summary_options_invalid(layout, summary_exchange, cache_transitions, error):
+    with pytest.raises(ValueError, match=error):
         get_cp_cu_seqlens(
-            cu_seqlens=torch.tensor([0, 16]),
-            world_size=4,
-            rank=0,
-            layout=layout,
-            summary_exchange=summary_exchange,
+            torch.tensor([0, 16]), world_size=4, rank=0,
+            layout=layout, summary_exchange=summary_exchange, cache_transitions=cache_transitions,
         )
 
 
@@ -260,23 +251,26 @@ def cp_checkpoint_case():
     def region(x):
         for ctx in contexts:
             result = prepare(
-                k=x, w=x, u=x, context=ctx, cu_seqlens=ctx.cu_seqlens, return_transitions=ctx.cache_transitions,
+                k=x, w=x, u=x, context=ctx, cu_seqlens=ctx.cu_seqlens * 2, return_transitions=ctx.cache_transitions,
             )
             entry = result[0] if ctx.cache_transitions else result
             if ctx.cache_transitions:
                 x = x + result[1].sum()
-            # Local consumers may modify their entry without altering the snapshot.
+            # local consumers may modify their entry without altering the snapshot.
             entry.add_(1)
             x = (x + entry.sum()).sin()
+        # early-stop replay must also release an unused forward suffix.
+        prepare(k=x, w=x, u=x, context=contexts[-1], return_transitions=contexts[-1].cache_transitions)
         completions.append(True)
         return x
 
     def snapshots():
-        return [weakref.ref(item[1]) for scope in scopes if scope() is not None for item in scope().entries]
+        return [weakref.ref(tensor) for scope in scopes if scope() is not None
+                for item in scope().entries for tensor in (item[1], item[3]) if tensor is not None]
 
     return SimpleNamespace(
         contexts=contexts, calls=calls, scopes=scopes, completions=completions,
-        context_fn=context_fn, region=region, prepare=prepare, snapshots=snapshots,
+        context_fn=context_fn, region=region, snapshots=snapshots,
     )
 
 
@@ -285,95 +279,39 @@ def cp_checkpoint_case():
     [(False, False), (True, False), (True, True)],
     ids=['complete-replay', 'early-stop', 'early-stop-with-transitions'],
 )
-def test_cp_recompute_checkpoint_matches(cp_checkpoint_case, early_stop, cache_transitions):
-    case = cp_checkpoint_case
-    for ctx in case.contexts:
-        ctx.cache_transitions = cache_transitions
-    x = torch.linspace(-.3, .3, 8, dtype=torch.float64).reshape(1, 4, 1, 2).requires_grad_()
-    reference_x = x.detach().clone().requires_grad_()
-    with set_checkpoint_early_stop(early_stop):
-        reference = checkpoint(case.region, reference_x, use_reentrant=False)
-    reference.sum().backward()
-    assert len(case.calls) == 4
-    case.calls.clear()
-    case.completions.clear()
-    with set_checkpoint_early_stop(early_stop):
-        output = checkpoint(case.region, x, use_reentrant=False, context_fn=case.context_fn)
-    saved = case.snapshots()
-    assert len(saved) == 2
-    assert all(ref().shape == (1, 1, 2, 2) for ref in saved)
-    output.sum().backward()
-    assert torch.equal(output, reference) and torch.equal(x.grad, reference_x.grad)
-    assert len(case.calls) == 2
-    assert len(case.completions) == (1 if early_stop else 2)
-    assert all(ref() is None for ref in saved)
-
-
-def test_cp_recompute_derived_offsets(cp_checkpoint_case):
-    case = cp_checkpoint_case
-    offsets = []
-
-    def region(x):
-        cu_seqlens = case.contexts[0].cu_seqlens * 2
-        offsets.append(cu_seqlens)
-        entry = case.prepare(k=x, w=x, u=x, context=case.contexts[0], cu_seqlens=cu_seqlens)
-        return (x + entry.sum()).sin()
-
-    x = torch.ones(1, 4, 1, 2, dtype=torch.float64, requires_grad=True)
-    ref_x = x.detach().clone().requires_grad_()
-    checkpoint(region, ref_x, use_reentrant=False).sum().backward()
-    output = checkpoint(region, x, use_reentrant=False, context_fn=case.context_fn)
-    output.sum().backward()
-    assert torch.equal(x.grad, ref_x.grad)
-    assert len(offsets) == 4 and len({id(value) for value in offsets}) == 4
-
-
-def test_cp_recompute_early_stop_unused_state(cp_checkpoint_case):
-    case = cp_checkpoint_case
-
-    def region(x):
-        entry = case.prepare(k=x, w=x, u=x, context=case.contexts[0])
-        result = (x + entry.sum()).sin()
-        case.prepare(k=x, w=x, u=x, context=case.contexts[1])
-        return result
-
-    x = torch.ones(1, 4, 1, 2, requires_grad=True)
-    output = checkpoint(region, x, use_reentrant=False, context_fn=case.context_fn)
-    saved = case.snapshots()
-    assert len(saved) == 2
-    replay_scope = case.scopes[-1]()
-    output.sum().backward()
-    assert replay_scope.position == 1
-    assert len(case.calls) == 2 and all(ref() is None for ref in saved)
-
-
-@pytest.mark.parametrize('cache_transitions', [False, True])
-def test_cp_recompute_reverse_backward_and_discard(cp_checkpoint_case, cache_transitions):
+def test_cp_recompute_checkpoint_lifecycle(cp_checkpoint_case, early_stop, cache_transitions):
     case = cp_checkpoint_case
     for ctx in case.contexts:
         ctx.cache_transitions = cache_transitions
     inputs = [torch.full((1, 4, 1, 2), value, dtype=torch.float64, requires_grad=True) for value in (.1, .2)]
     references = [x.detach().clone().requires_grad_() for x in inputs]
-    for x in references:
-        case.region(x).sum().backward()
+    with set_checkpoint_early_stop(early_stop):
+        expected = [checkpoint(case.region, x, use_reentrant=False) for x in references]
+    for output in expected:
+        output.sum().backward()
+    assert len(case.calls) == (10 if early_stop else 12)
     case.calls.clear()
-    outputs = [checkpoint(case.region, x, use_reentrant=False, context_fn=case.context_fn) for x in inputs]
+    case.completions.clear()
+    with set_checkpoint_early_stop(early_stop):
+        outputs = [checkpoint(case.region, x, use_reentrant=False, context_fn=case.context_fn) for x in inputs]
     saved = case.snapshots()
-    transitions = [
-        weakref.ref(item[3]) for scope in case.scopes if scope() is not None
-        for item in scope().entries if item[3] is not None
-    ]
-    assert len(transitions) == (4 if cache_transitions else 0)
-    assert len(saved) == 4
+    replay_scopes = [scope() for scope in case.scopes]
+    per_checkpoint = 6 if cache_transitions else 3
+    assert len(saved) == 2 * per_checkpoint
+    assert all(ref().shape == (1, 1, 2, 2) for ref in saved)
+    assert all(torch.equal(output, reference) for output, reference in zip(outputs, expected))
     outputs[1].sum().backward()
-    assert all(ref() is not None for ref in saved[:2])
-    assert all(ref() is None for ref in saved[2:])
+    assert all(ref() is not None for ref in saved[:per_checkpoint])
+    assert all(ref() is None for ref in saved[per_checkpoint:])
     outputs[0].sum().backward()
     assert all(torch.equal(x.grad, reference.grad) for x, reference in zip(inputs, references))
-    assert len(case.calls) == 4 and all(ref() is None for ref in saved + transitions)
+    assert len(case.calls) == 6
+    assert all(scope.position == (2 if early_stop else 3) for scope in replay_scopes)
+    assert len(case.completions) == (2 if early_stop else 4)
+    assert all(ref() is None for ref in saved)
     unused = checkpoint(case.region, inputs[0], use_reentrant=False, context_fn=case.context_fn)
     discarded = case.snapshots()
-    assert len(discarded) == 2
+    assert len(discarded) == per_checkpoint
     del unused
     gc.collect()
     assert all(ref() is None for ref in discarded)
@@ -398,8 +336,8 @@ def test_cp_recompute_exception_releases_entries(cp_checkpoint_case, phase):
             output = checkpoint(region, x, use_reentrant=False, context_fn=case.context_fn)
         fail = True
         output.sum().backward()
-    assert len(saved) == 2 and all(ref() is None for ref in saved)
-    # A failed replay must not leave a context active for the next invocation.
+    assert len(saved) == 3 and all(ref() is None for ref in saved)
+    # a failed replay must not leave a context active for the next invocation.
     checkpoint(case.region, x, use_reentrant=False, context_fn=case.context_fn).sum().backward()
 
 
@@ -429,14 +367,6 @@ def test_cp_recompute_repeated_and_nested_replay(cp_checkpoint_case):
     with pytest.raises(RuntimeError, match='Nested CP'):
         checkpoint(nested, x, use_reentrant=False, context_fn=case.context_fn)
     checkpoint(case.region, x, use_reentrant=False, context_fn=case.context_fn).sum().backward()
-
-
-def test_transition_cache_requires_contiguous():
-    with pytest.raises(ValueError, match='transition caching'):
-        get_cp_cu_seqlens(
-            torch.tensor([0, 16]), world_size=4, rank=0,
-            layout='zigzag', cache_transitions=True,
-        )
 
 
 @pytest.mark.parametrize(
@@ -489,16 +419,13 @@ def test_default_preprocess_preserves_no_cp_calls(monkeypatch):
 def test_summary_options_reject_globally_disabled_dispatch(run_python):
     run_python(
         """
+        import pytest
         import torch
         from fla.ops.cp.chunk_delta_h import chunk_gated_delta_rule_fwd_h_pre_process
 
         tensor = torch.zeros(1)
-        try:
+        with pytest.raises(NotImplementedError, match='enabled Triton-Ascend CP backend'):
             chunk_gated_delta_rule_fwd_h_pre_process(k=tensor, w=tensor, u=tensor, return_transitions=True)
-        except NotImplementedError as error:
-            assert 'enabled Triton-Ascend CP backend' in str(error)
-        else:
-            raise AssertionError('disabled dispatch silently accepted CP transition caching')
         """,
         FLA_DISABLE_BACKEND_DISPATCH='1',
     )
