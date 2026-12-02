@@ -571,6 +571,7 @@ def chunk_kda_bwd(
     use_graph: bool = False,
     chunk_offsets: torch.LongTensor | None = None,
     output_dtype: torch.dtype | None = None,
+    cp_transitions: torch.Tensor | None = None,
     **kwargs,
 ):
     H, HV = q.shape[2], v.shape[2]
@@ -658,6 +659,7 @@ def chunk_kda_bwd(
             chunk_size=chunk_size,
             state_v_first=state_v_first,
             use_graph=use_graph,
+            cached_transitions=cp_transitions,
         )
 
     dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(

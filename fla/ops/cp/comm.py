@@ -15,6 +15,8 @@ import torch.distributed as dist
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
+    from fla.ops.cp.context import FLACPContext
+
 
 def all_gather_into_tensor(
     inp: torch.Tensor,
@@ -39,6 +41,68 @@ def all_gather_into_tensor(
         out = torch.empty(world_size, *inp.shape, device=inp.device, dtype=inp.dtype)
     handle = dist.all_gather_into_tensor(out, inp, group=group, async_op=async_op)
     return out, handle
+
+
+def exchange_cp_summaries(
+    inp: torch.Tensor,
+    context: FLACPContext,
+    forward: bool,
+    return_transitions: bool = False,
+) -> tuple[torch.Tensor, int, torch.Tensor | None]:
+    """Return ordered summaries, merge rank, and optional compact successor M.
+
+    Sparse cached forward sends S/M to successors and M to predecessors in one
+    collective. Zero-split ranks still participate unless the whole plan is empty.
+    """
+    if return_transitions and not forward:
+        raise ValueError("Transition caches can only be collected in forward.")
+    key_dim = inp.shape[-2]
+    if context.summary_exchange == 'all_gather':
+        gathered, _ = all_gather_into_tensor(inp=inp, group=context.group)
+        rank = dist.get_rank(group=context.group)
+        transitions = gathered[rank + 1:rank + 1 + context.post_num_ranks, ..., -key_dim:].clone(
+            memory_format=torch.contiguous_format,
+        ) if return_transitions else None
+        return gathered, rank, transitions
+
+    plan = context.summary_exchange_plan
+    send_counts, recv_counts = (plan.send_counts, plan.recv_counts) if forward else (plan.recv_counts, plan.send_counts)
+    num_send, num_recv = sum(send_counts), sum(recv_counts)
+    if return_transitions:
+        summary_size = inp.numel()
+        matrix_shape = (*inp.shape[:-1], key_dim)
+        matrix_size = inp[..., -key_dim:].numel()
+        send_counts, recv_counts = (
+            [post * summary_size + pre * matrix_size for post, pre in zip(send_counts, recv_counts)],
+            [pre * summary_size + post * matrix_size for post, pre in zip(send_counts, recv_counts)],
+        )
+        received = inp.new_empty(sum(recv_counts))
+    else:
+        received = inp.new_empty((num_recv, *inp.shape))
+    if plan.active:
+        if return_transitions:
+            # All predecessors precede all successors in destination order.
+            parts = [inp[..., -key_dim:].reshape(-1)] * num_recv if num_recv else []
+            parts += [inp.reshape(-1)] * num_send
+            outgoing = torch.cat(parts) if parts else inp.new_empty(0)
+            del parts
+        else:
+            outgoing = inp.unsqueeze(0).expand(num_send, *inp.shape).contiguous()
+        dist.all_to_all_single(
+            output=received,
+            input=outgoing,
+            output_split_sizes=list(recv_counts),
+            input_split_sizes=list(send_counts),
+            group=context.group,
+        )
+        del outgoing
+    if return_transitions:
+        prefix_size = num_recv * summary_size
+        summaries = received[:prefix_size].view(num_recv, *inp.shape)
+        transitions = received[prefix_size:].view(num_send, *matrix_shape).clone()
+        return summaries, num_recv, transitions
+    # Backward consumes chronological receives in reverse.
+    return received, num_recv if forward else -1, None
 
 
 def all_reduce_sum(

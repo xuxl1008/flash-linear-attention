@@ -16,7 +16,8 @@ import torch.distributed as dist
 import triton
 import triton.language as tl
 
-from fla.ops.cp.comm import all_gather_into_tensor
+from fla.ops.cp.checkpoint_state_cache import _cache_cp_entry
+from fla.ops.cp.comm import all_gather_into_tensor, exchange_cp_summaries
 from fla.ops.utils.op import exp2
 from fla.utils import ascend_compile_kwargs, input_guard
 from fla.utils.ascend_ub_manager import (
@@ -415,10 +416,13 @@ def merge_fwd_bwd_kernel_npu(
     STATE_V_FIRST: tl.constexpr = False,
     AFFINE_CHAIN_PRECISION: tl.constexpr = None,
     NUM_RANKS_ON_DEVICE: tl.constexpr = False,
+    cached_m=None,
+    CACHED_M: tl.constexpr = False,
 ):
     """Merge kernel for CP on NPU.
 
     Merges h/m matrices across ranks or sub-sequences.
+    CACHED_M reads compact backward G and applies separate forward M transposed.
     Grid: (V/BV, HV) for CP mode, (V/BV, NUM_SEQ_ENTRIES, HV) for intracard mode.
     """
     i_v = tl.program_id(0).to(tl.int64)
@@ -495,8 +499,9 @@ def merge_fwd_bwd_kernel_npu(
         else:
             num_ranks = pre_or_post_num_ranks.to(tl.int64)
         h += i_h * K * V
-        ag_hm += i_h * K * (K + V)
-        stride = HV * K * (K + V)
+        row_stride: tl.constexpr = V if CACHED_M else K + V
+        ag_hm += i_h * K * row_stride
+        stride = HV * K * row_stride
         if STATE_V_FIRST:
             b_h = tl.zeros([BV, BK], dtype=tl.float32)
         else:
@@ -506,9 +511,13 @@ def merge_fwd_bwd_kernel_npu(
                 cur_rank = rank - num_ranks + idx
             else:
                 cur_rank = rank + num_ranks - idx
-            p_ag_h = ag_hm + cur_rank * stride + o_k[:, None] * (K + V) + o_v[None, :]
+            p_ag_h = ag_hm + cur_rank * stride + o_k[:, None] * row_stride + o_v[None, :]
             b_ag_h = tl.load(p_ag_h, mask=m_k[:, None] & m_v[None, :], other=0.0)
-            p_ag_m = ag_hm + cur_rank * stride + V + o_k[:, None] * (K + V) + o_k[None, :]
+            if CACHED_M:
+                p_ag_m = cached_m + ((cur_rank - rank - 1) * HV + i_h) * K * K
+                p_ag_m += o_k[:, None] + o_k[None, :] * K
+            else:
+                p_ag_m = ag_hm + cur_rank * stride + V + o_k[:, None] * (K + V) + o_k[None, :]
             b_ag_m = tl.load(p_ag_m, mask=m_k[:, None] & m_k[None, :], other=0.0)
             if STATE_V_FIRST:
                 # a new accumulator keeps b_h in one address space on NPU.
@@ -562,6 +571,7 @@ def pre_process_bwd_kernel_merged_npu(
     V_OFFSET: tl.constexpr = 0,
     NH_OFFSET: tl.constexpr = 0,
     AFFINE_CHAIN_PRECISION: tl.constexpr = None,
+    DHM_ROW_STRIDE: tl.constexpr = 0,
 ):
     """Backward pre-process kernel for CP on NPU.
 
@@ -596,7 +606,8 @@ def pre_process_bwd_kernel_merged_npu(
         g += (bos + i_h.to(tl.int64) * T_seq).to(tl.int64)
     if USE_GK:
         gk += ((bos * HV + i_h) * K).to(tl.int64)
-    dhm += i_h * K * (V + K)
+    stride_dhm: tl.constexpr = V + K if DHM_ROW_STRIDE == 0 else DHM_ROW_STRIDE
+    dhm += i_h * K * stride_dhm
     stride_qk = H * K
     stride_w = H * K if USE_BG else HV * K
 
@@ -736,7 +747,6 @@ def pre_process_bwd_kernel_merged_npu(
                 else:
                     b_dh4 += tl.dot(b_q.to(b_q.dtype), b_do.to(b_q.dtype)) - tl.dot(b_w, b_dv.to(b_w.dtype))
 
-        stride_dhm = V + K
         p_dh1 = dhm + o_k1[:, None] * stride_dhm + o_vb[None, :]
         tl.store(p_dh1, b_dh1.to(p_dh1.dtype.element_ty), mask=m_k1[:, None] & m_vb[None, :])
         if K > 64:
@@ -798,6 +808,7 @@ def pre_process_bwd_kernel_merged_npu(
 
 
 @input_guard
+@_cache_cp_entry
 def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -812,10 +823,17 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     initial_state: torch.Tensor | None = None,
     context: FLACPContext = None,
     use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_transitions: bool = False,
+) -> torch.Tensor | None | tuple[torch.Tensor | None, torch.Tensor | None]:
     """Forward pre-process for CP on NPU."""
     if context is None or context.group is None:
-        return initial_state
+        return (initial_state, None) if return_transitions else initial_state
+    if context.summary_exchange == 'alltoallv' and use_graph:
+        raise NotImplementedError("Sparse summary exchange does not support graph replay.")
+    if context.cache_transitions and not return_transitions:
+        raise NotImplementedError("Transition caching must be consumed by the KDA/GDN autograd entry.")
+    if return_transitions and (use_graph or context.layout != 'contiguous'):
+        raise NotImplementedError("Transition caching requires eager contiguous CP.")
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
@@ -952,7 +970,9 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
     # needs every rank, and host-side flags are frozen at capture
     if use_graph or not context.is_last_rank:
         launch_fwd(hm, cu_last)
-    ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
+    ag_hm, rank, transitions = exchange_cp_summaries(
+        inp=hm, context=context, forward=True, return_transitions=return_transitions,
+    )
     # a zero num_ranks merge just re-stores the zeros initial_state[0] already holds
     if use_graph or not context.is_first_rank:
         merge_fwd(
@@ -962,6 +982,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process_npu(
             rank,
             use_graph,
         )
+    if return_transitions:
+        return initial_state, transitions
     return initial_state
 
 
@@ -983,16 +1005,29 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     context: FLACPContext | None = None,
     chunk_size: int = 64,
     use_graph: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    cached_transitions: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Backward pre-process for CP on NPU."""
     if context is None or context.group is None:
         return dht, initial_state
+    if context.summary_exchange == 'alltoallv' and use_graph:
+        raise NotImplementedError("Sparse summary exchange does not support graph replay.")
+    if context.cache_transitions != (cached_transitions is not None):
+        raise ValueError("Backward must receive the transitions saved by this forward invocation.")
+    if cached_transitions is not None and use_graph:
+        raise NotImplementedError("Transition caching does not support graph replay.")
     assert dht is None, "When enable CP, the provided dht must be None."
     # Ascend affine chains stay in IEEE FP32, matching CP_DOT_PRECISION.
     affine_precision = "ieee"
     rank = dist.get_rank(context.group)
 
     B, T, H, K, V, HV = *q.shape, do.shape[-1], do.shape[2]
+    if cached_transitions is not None and (
+        cached_transitions.shape != (context.post_num_ranks, HV, K, K) or
+        not cached_transitions.is_contiguous() or cached_transitions.dtype != torch.float32 or
+        cached_transitions.device != q.device
+    ):
+        raise ValueError("Cached transitions must be contiguous FP32 successor maps on the input device.")
     BT = chunk_size
     assert K <= 256, "current kernel does not support head dimension being larger than 256."
     BK = triton.next_power_of_2(K)
@@ -1005,7 +1040,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     block_size = _get_block_size(K, V)
 
     def launch_bwd(dhm_part, cu_win):
-        nv_chunks = triton.cdiv(V, block_size) + triton.cdiv(K, block_size)
+        nv_chunks = triton.cdiv(V, block_size) + (triton.cdiv(K, block_size) if cached_transitions is None else 0)
         _launch_preprocess_kernel(
             pre_process_bwd_kernel_merged_npu,
             nv_chunks=nv_chunks,
@@ -1033,6 +1068,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
                 'V_OFFSET': 0,
                 'NH_OFFSET': 0,
                 'AFFINE_CHAIN_PRECISION': affine_precision,
+                'DHM_ROW_STRIDE': 0 if cached_transitions is None else V,
             },
         )
 
@@ -1060,6 +1096,8 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
             STATE_V_FIRST=state_v_first,
             AFFINE_CHAIN_PRECISION=affine_precision,
             NUM_RANKS_ON_DEVICE=num_ranks_on_device,
+            cached_m=cached_transitions,
+            CACHED_M=cached_transitions is not None,
             **ascend_compile_kwargs(),
         )
 
@@ -1093,7 +1131,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
                 )
         return dht, None
 
-    dhm = q.new_zeros(HV, K, V + K, dtype=torch.float32)
+    dhm = q.new_zeros(HV, K, V + K if cached_transitions is None else V, dtype=torch.float32)
     if state_v_first:
         dht = q.new_zeros(N, HV, V, K, dtype=torch.float32)
     else:
@@ -1104,7 +1142,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process_npu(
     if use_graph or not context.is_first_rank:
         launch_bwd(dhm, cu_seqlens[:2])
 
-    ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
+    ag_dhm, rank, _ = exchange_cp_summaries(inp=dhm, context=context, forward=False)
 
     # a zero num_ranks merge just re-stores the zeros dht already holds
     if use_graph or not context.is_last_rank:

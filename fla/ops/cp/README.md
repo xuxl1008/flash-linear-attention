@@ -78,6 +78,60 @@ Variable-length inputs start as global `cu_seqlens` **before** partitioning; `bu
 
 ---
 
+## Ascend summary exchange and state reuse
+
+Sparse exchange, received-transition caching, and checkpoint entry reuse require eager contiguous packed CP on Triton-Ascend. Inputs have one physical batch, equal token partitions, and arbitrary document lengths. Unsupported or disabled backend dispatch fails explicitly; CPU metadata construction is supported. Zigzag, compile, and graph capture are unsupported.
+
+Choose the transport and cache policy in Python after selecting each rank's NPU and initializing its HCCL process group. There is no model/Trainer YAML setting or automatic budget threshold:
+
+```python
+cp_context = build_cp_context(
+    cu_seqlens_global,
+    group=dist.group.WORLD,
+    summary_exchange="alltoallv",
+    cache_transitions=True,
+)
+```
+
+All four combinations support KDA/GDN. AllGather without caching remains the default. All ranks must use identical global boundaries and policies; keep device offsets and their CPU mirror immutable.
+
+| `summary_exchange` | `cache_transitions` | Forward exchange                                            | Backward exchange   |
+| ------------------ | ------------------- | ----------------------------------------------------------- | ------------------- |
+| `"all_gather"`     | `False`             | S/M to all ranks                                            | G/N to all ranks    |
+| `"all_gather"`     | `True`              | S/M to all ranks; retain successor M                        | G to all ranks      |
+| `"alltoallv"`      | `False`             | S/M to document successors                                  | G/N to predecessors |
+| `"alltoallv"`      | `True`              | S/M to successors and M to predecessors; retain successor M | G to predecessors   |
+
+For a document window, `H_out = S + M @ H_in` and `D_in = G + N @ D_out`, with S/G shaped `[HV,K,V]` and M/N shaped `[HV,K,K]` in key-first storage. Value-first storage changes orientation, not map order. AllToAllV derives routes from global document boundaries without per-document groups: forward sends tail summaries to document successors, and backward reverses those edges for head summaries. Receives preserve source-rank order. Every rank joins an active collective, including zero-split ranks; only a globally disconnected plan skips exchange. Long documents can favor AllGather because sparse sends replicate summaries for each consumer.
+
+### Received-transition cache
+
+With `cache_transitions=True`, each autograd call saves compact copies of original successor M maps. Backward produces and exchanges G only, merging successors in reverse order as `D = M.T @ D + G` from `D = 0`. M transpose equals independently computed N in real arithmetic; floating-point chains can differ, so output and gradient comparisons must retain the existing reference tolerances.
+
+At a document reset, only the farthest successor can have different head/tail documents. It is merged first into zero terminal gradient, so its tail M has no effect only if M is finite. This contract excludes nonzero terminal-state gradients (`dHT`); the public CP API does not accept initial/final states. Saved M values are local maps, not composed products.
+
+Autograd owns M for each invocation, including its ordinary `retain_graph` lifetime; the reusable CP context stores metadata only. Sparse outgoing packs and temporary views are released before compacting M, so only the compact copy survives for backward. At `K=V`, caching halves AllGather's backward logical input and reduces the forward/backward pair by 25%. Sparse caching moves M traffic to forward with unchanged total logical bytes: at `HV=96, K=V=128`, each dependency edge changes from 12+12 MiB to 18+6 MiB. Retained storage is `post_num_ranks * HV * K * K * 4` bytes per call and accumulates across live calls. Temporary buffers also affect peak memory; neither cache policy guarantees lower peaks or latency.
+
+### Checkpoint entry reuse
+
+```python
+from torch.utils.checkpoint import checkpoint
+from fla.ops.cp import cp_recompute_context_fn
+
+# core closes over the immutable cp_context and returns local attention output.
+output = checkpoint(
+    core, q_local, k_local, v_local, g_local, beta_local,
+    use_reentrant=False,
+    context_fn=cp_recompute_context_fn,
+)
+```
+
+Enable the same checkpoint regions on every rank and pass the factory itself for each invocation. Forward saves an independent FP32 copy of the actual first local document's H0; each checkpoint scope also retains that call's read-only M when transition caching is enabled. Replay recomputes local preparation/attention while skipping forward summary production, exchange, and merge. Real backward, convolution halos, and other collectives still execute. H0 costs `HV*K*V*4` bytes per call (6 MiB at `HV=96, K=V=128`), summed across live scopes rather than local tokens.
+
+Replay requires identical inputs and call order with immutable context metadata, including deterministic random preprocessing. It checks context identity/version and tensor layouts; derived offsets may be recreated, but arbitrary input mutation or swaps between identically described calls are not detected. Multiple in-flight scopes and reverse backward are supported. Replay exit, including early-stop/errors, or unused-graph disposal releases entries. Do not reuse the factory's returned pair. Nested scopes and a second replay with `retain_graph` are unsupported.
+
+---
+
 ## Notation
 
 We follow the notation from the [Kimi Linear technical report](https://yzhang.site/assets/pubs/techreport/2025/kda.pdf) (Section 2.1). Throughout this document, subscript $[t]$ denotes chunk index, while subscript $t$ denotes token position.

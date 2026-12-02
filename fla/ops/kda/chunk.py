@@ -87,7 +87,7 @@ class ChunkKDAFunction(torch.autograd.Function):
 
         g_input = g
 
-        (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state) = chunk_kda_fwd(
+        (o, final_state, g_cumsum, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state, cp_transitions) = chunk_kda_fwd(
             q=q,
             k=k,
             v=v,
@@ -111,6 +111,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             cp_context=cp_context,
             use_graph=use_graph,
             chunk_offsets=chunk_offsets,
+            return_cp_transitions=True,
         )
 
         if return_intermediate_states:
@@ -140,6 +141,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             cu_seqlens,
             chunk_indices,
             chunk_offsets,
+            cp_transitions,
         )
         ctx.use_graph = use_graph
         ctx.chunk_size = chunk_size
@@ -161,7 +163,7 @@ class ChunkKDAFunction(torch.autograd.Function):
     def backward(ctx, do: torch.Tensor, dht: torch.Tensor):
         (q, q_rstd, k, k_rstd, v, g_cumsum, g_input, beta_raw, beta, A_log, dt_bias, Aqk, Akk,
          w, u, qg, kg, v_new, h,
-         initial_state, cu_seqlens, chunk_indices, chunk_offsets) = (
+         initial_state, cu_seqlens, chunk_indices, chunk_offsets, cp_transitions) = (
             ctx.saved_tensors
         )
 
@@ -198,6 +200,7 @@ class ChunkKDAFunction(torch.autograd.Function):
             use_graph=ctx.use_graph,
             chunk_offsets=chunk_offsets,
             output_dtype=None if (ctx.use_qk_l2norm_in_kernel or ctx.use_graph or q.dtype != k.dtype) else q.dtype,
+            cp_transitions=cp_transitions,
         )
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)
