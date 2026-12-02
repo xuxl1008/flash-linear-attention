@@ -78,13 +78,13 @@ Variable-length inputs start as global `cu_seqlens` **before** partitioning; `bu
 
 ---
 
-## Sparse summary exchange (proposal)
+## Sparse summary exchange
 
-An optional `summary_exchange="alltoallv"` context will send contiguous-layout summaries only to ranks that consume the same document. AllGather remains the default. The plan is derived from global sequence boundaries when building the CP context, without creating per-document process groups.
+An optional `build_cp_context(..., summary_exchange="alltoallv")` context sends contiguous-layout summaries only to ranks that consume the same document. AllGather remains the default. The plan is derived from global sequence boundaries when building the CP context, without creating per-document process groups.
 
 Forward sends each rank's tail summary to its following consumers; backward reverses these edges for the head summary. Received summaries stay in source-rank order and use the existing merge arithmetic. Every rank participates when any document crosses a rank boundary, including ranks with zero local counts. An entirely disconnected plan skips the summary collective.
 
-The initial scope excludes zigzag and graph replay. A single long document is valid but may favor AllGather because sparse sends replicate the local summary for each consumer. This is a routing option, not a general latency guarantee or a change to state precision.
+Zigzag and graph replay are not supported by this option. A single long document is valid but may favor AllGather because sparse sends replicate the local summary for each consumer. This is a routing option, not a general latency guarantee or a change to state precision.
 
 ---
 
