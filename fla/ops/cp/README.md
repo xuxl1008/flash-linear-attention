@@ -78,6 +78,16 @@ Variable-length inputs start as global `cu_seqlens` **before** partitioning; `bu
 
 ---
 
+## Sparse summary exchange
+
+An optional `build_cp_context(..., summary_exchange="alltoallv")` context sends contiguous-layout summaries only to ranks that consume the same document. AllGather remains the default. The plan is derived from global sequence boundaries when building the CP context, without creating per-document process groups.
+
+Forward sends each rank's tail summary to its following consumers; backward reverses these edges for the head summary. Received summaries stay in source-rank order and use the existing merge arithmetic. Every rank participates when any document crosses a rank boundary, including ranks with zero local counts. An entirely disconnected plan skips the summary collective.
+
+Zigzag and graph replay are not supported by this option. A single long document is valid but may favor AllGather because sparse sends replicate the local summary for each consumer. This is a routing option, not a general latency guarantee or a change to state precision.
+
+---
+
 ## Notation
 
 We follow the notation from the [Kimi Linear technical report](https://yzhang.site/assets/pubs/techreport/2025/kda.pdf) (Section 2.1). Throughout this document, subscript $[t]$ denotes chunk index, while subscript $t$ denotes token position.
