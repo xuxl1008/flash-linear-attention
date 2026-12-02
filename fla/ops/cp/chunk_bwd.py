@@ -26,7 +26,7 @@ from fla.utils import autotune_cache_kwargs, check_shared_mem
         for num_warps in [2, 4]
         for num_stages in ([4, 3, 2, 1] if check_shared_mem('ampere') else [1])
     ],
-    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN'],
+    key=['H', 'HV', 'K', 'V', 'BT', 'USE_G', 'USE_GK', 'USE_BG', 'IS_VARLEN', 'MULTI_SEQS'],
     prune_configs_by={'early_config_prune': _prune_cp_configs},
     **autotune_cache_kwargs,
 )
@@ -54,6 +54,8 @@ def chunk_cp_bwd_kernel_dh(
     USE_GK: tl.constexpr,
     USE_BG: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    MULTI_SEQS: tl.constexpr = False,
+    CU_SEQLENS_STRIDE: tl.constexpr = 1,
 ):
     """Summarize local backward propagation as dh_in = dM @ dh_out + dh_local.
 
@@ -61,9 +63,10 @@ def chunk_cp_bwd_kernel_dh(
     Both the zero-terminal-gradient response and its boundary-gradient transform scan chunks in reverse order.
     """
     i_c, i_h = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-    i_n = 0
+    i_n = tl.program_id(2).to(tl.int64) if MULTI_SEQS else 0
     if IS_VARLEN:
-        bos, eos = tl.load(cu_seqlens + i_n).to(tl.int64), tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+        bos = tl.load(cu_seqlens + i_n * CU_SEQLENS_STRIDE).to(tl.int64)
+        eos = tl.load(cu_seqlens + i_n * CU_SEQLENS_STRIDE + 1).to(tl.int64)
         T = (eos - bos).to(tl.int32)
         NT = tl.cdiv(T, BT)
     else:
@@ -83,7 +86,7 @@ def chunk_cp_bwd_kernel_dh(
         g += (bos * HV + i_h).to(tl.int64)
     if USE_GK:
         gk += ((bos * HV + i_h) * K).to(tl.int64)
-    dhm += i_h * K * (V + K)
+    dhm += (i_n * HV + i_h) * K * (V + K)
     stride_qk = H * K
     stride_w = H * K if USE_BG else HV * K
 
@@ -393,15 +396,42 @@ def chunk_cp_bwd_dh(
     scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
     chunk_size: int = 64,
+    multi_seqs: bool = False,
 ) -> None:
-    """Write the backward affine summary of one local sequence into dhm."""
+    """Write backward affine summaries into dhm.
+
+    By default, summarize the first dense sample or the first cu_seqlens window
+    into [HV, K, V+K]. With multi_seqs=True, dense inputs summarize each batch
+    sample into [B, HV, K, V+K]. Packed inputs have B=1 and use either contiguous
+    cumulative offsets [N+1] or independent [N, 2] start/end pairs with contiguous
+    pairs; their output is [N, HV, K, V+K]. Offsets are absolute token positions,
+    and prepared inputs must use chunk boundaries aligned to each window.
+    """
     _check_cp_device(k.device)
-    _, T, H, K = q.shape
+    B, T, H, K = q.shape
     HV, V = do.shape[2:]
+    cu_seqlens_stride = 1
+    if multi_seqs:
+        if cu_seqlens is None:
+            N = B
+        else:
+            if B != 1:
+                raise ValueError("Packed multi-sequence summaries require a batch dimension of one.")
+            if cu_seqlens.ndim == 1 and cu_seqlens.is_contiguous():
+                N = len(cu_seqlens) - 1
+            elif cu_seqlens.ndim == 2 and cu_seqlens.shape[1] == 2 and cu_seqlens.stride(1) == 1:
+                N = len(cu_seqlens)
+                cu_seqlens_stride = cu_seqlens.stride(0)
+            else:
+                raise ValueError("Expected contiguous cumulative offsets or [N, 2] start/end pairs.")
+        if N < 1 or dhm.shape != (N, HV, K, V + K):
+            raise ValueError("Multi-sequence summary output must have shape [N, HV, K, V+K] with N > 0.")
     BK = triton.next_power_of_2(K)
     # each column block scans the sequence serially; 32-column blocks shorten the M chains and keep fp32 strips in registers
     BV = 32
     grid = (triton.cdiv(V, BV) + triton.cdiv(K, BV), HV)
+    if multi_seqs:
+        grid += (N,)
     chunk_cp_bwd_kernel_dh[grid](
         q=q,
         k=k if bg is None else bg,
@@ -422,4 +452,6 @@ def chunk_cp_bwd_dh(
         BV=BV,
         BK=BK,
         USE_BG=bg is not None,
+        MULTI_SEQS=multi_seqs,
+        CU_SEQLENS_STRIDE=cu_seqlens_stride,
     )
