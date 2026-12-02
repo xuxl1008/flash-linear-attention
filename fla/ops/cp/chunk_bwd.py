@@ -426,6 +426,8 @@ def chunk_cp_bwd_dh(
                 raise ValueError("Expected contiguous cumulative offsets or [N, 2] start/end pairs.")
         if N < 1 or dhm.shape != (N, HV, K, V + K):
             raise ValueError("Multi-sequence summary output must have shape [N, HV, K, V+K] with N > 0.")
+        if not dhm.is_contiguous():
+            raise ValueError("Multi-sequence summaries require a contiguous output buffer.")
     BK = triton.next_power_of_2(K)
     # each column block scans the sequence serially; 32-column blocks shorten the M chains and keep fp32 strips in registers
     BV = 32

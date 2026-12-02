@@ -306,6 +306,15 @@ def test_chunk_bwd_multi_seqs(layout, gate, H, HV, K, V, use_bg):
     tensors = dict(q=q, k=k, w=w, do=do, dv=dv, g=g, gk=gk, bg=bg)
     actual = torch.full((len(windows), HV, K, V + K), float('nan'), device=device)
     expected = torch.full_like(actual, float('nan'))
+    with pytest.raises(ValueError, match='contiguous output'):
+        chunk_cp_bwd_dh(
+            **tensors,
+            dhm=actual.new_empty(len(windows), HV, V + K, K).transpose(-1, -2),
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_size=BT,
+            multi_seqs=True,
+        )
     chunk_cp_bwd_dh(
         **tensors,
         dhm=actual,
