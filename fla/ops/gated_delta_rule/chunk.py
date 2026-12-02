@@ -53,6 +53,7 @@ def chunk_gated_delta_rule_fwd(
     chunk_size: int = 64,
     return_intermediate_states: bool = False,
     disable_recompute: bool = False,
+    return_cp_transitions: bool = False,
 ):
     g_input = g if use_gate_in_kernel else None
     g = chunk_gate_cumsum_fwd(
@@ -77,8 +78,10 @@ def chunk_gated_delta_rule_fwd(
         chunk_size=chunk_size,
     )
 
+    cp_transitions = None
     if cp_context is not None:
-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+        cache_transitions = return_cp_transitions and cp_context.cache_transitions
+        entry = chunk_gated_delta_rule_fwd_h_pre_process(
             k=k,
             w=w,
             u=u,
@@ -88,7 +91,9 @@ def chunk_gated_delta_rule_fwd(
             context=cp_context,
             state_v_first=state_v_first,
             chunk_size=chunk_size,
+            return_transitions=cache_transitions,
         )
+        initial_state, cp_transitions = entry if cache_transitions else (entry, None)
 
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
@@ -119,8 +124,10 @@ def chunk_gated_delta_rule_fwd(
         chunk_size=chunk_size,
     )
     if disable_recompute:
-        return g, o, A, final_state, initial_state, g_input, h, w, v_new
-    return g, o, A, final_state, initial_state, g_input, h if return_intermediate_states else None, None, None
+        result = g, o, A, final_state, initial_state, g_input, h, w, v_new
+    else:
+        result = g, o, A, final_state, initial_state, g_input, h if return_intermediate_states else None, None, None
+    return (*result, cp_transitions) if return_cp_transitions else result
 
 
 def chunk_gated_delta_rule_bwd(
@@ -146,6 +153,7 @@ def chunk_gated_delta_rule_bwd(
     w: torch.Tensor | None = None,
     v_new: torch.Tensor | None = None,
     h: torch.Tensor | None = None,
+    cp_transitions: torch.Tensor | None = None,
 ):
     # w, v_new and h are the forward intermediates saved by `disable_recompute=True`
     if h is None:
@@ -203,6 +211,7 @@ def chunk_gated_delta_rule_bwd(
             context=cp_context,
             state_v_first=state_v_first,
             chunk_size=chunk_size,
+            cached_transitions=cp_transitions,
         )
 
     dh, dh0, dv = chunk_gated_delta_rule_bwd_dhu(
@@ -292,7 +301,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
 
         if chunk_indices is None and cu_seqlens is not None:
             chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu)
-        g, o, A, final_state, initial_state, g_input, h, w, v_new = chunk_gated_delta_rule_fwd(
+        g, o, A, final_state, initial_state, g_input, h, w, v_new, cp_transitions = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
@@ -311,6 +320,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_size=chunk_size,
             return_intermediate_states=return_intermediate_states,
             disable_recompute=disable_recompute,
+            return_cp_transitions=True,
         )
         if return_intermediate_states:
             return o.to(q.dtype), final_state, h
@@ -335,6 +345,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w,
             v_new,
             h,
+            cp_transitions,
         )
         ctx.scale = scale
         ctx.chunk_size = chunk_size
@@ -373,6 +384,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w,
             v_new,
             h,
+            cp_transitions,
         ) = ctx.saved_tensors
         dq, dk, dv, db, dg, dh0, dA_log, ddt_bias = chunk_gated_delta_rule_bwd(
             q=q,
@@ -397,6 +409,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             w=w,
             v_new=v_new,
             h=h,
+            cp_transitions=cp_transitions,
         )
         if ctx.use_qk_l2norm_in_kernel:
             dq = l2norm_bwd(q, q_rstd, dq)

@@ -10,6 +10,7 @@
 import contextlib
 import math
 from datetime import timedelta
+from functools import partial
 
 import pytest
 import torch
@@ -17,16 +18,17 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 from torch.distributed.distributed_c10d import _get_default_store
+from torch.utils.checkpoint import checkpoint
 
 with contextlib.suppress(ImportError):
     import torch_npu  # noqa: F401
 
-from fla.ops.cp import build_cp_context
+from fla.ops.cp import build_cp_context, cp_recompute_context_fn
 from fla.ops.kda import chunk_kda
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.kda.naive import naive_recurrent_kda
 from fla.utils import IS_NPU, IS_TF32_SUPPORTED, assert_close, device, device_torch_lib
-from tests.cp.utils import gather_global, shard_tensor
+from tests.cp.utils import check_summary_routes, gather_global, shard_tensor
 
 pytestmark = pytest.mark.skipif(not (IS_TF32_SUPPORTED or IS_NPU), reason="requires NVIDIA Ampere or newer, or Ascend")
 
@@ -250,6 +252,10 @@ def _run_chunk(
     state_v_first: bool = False,
     use_tf32x3_affine_chain: bool | None = None,
     layout: str = 'contiguous',
+    summary_exchange: str = 'all_gather',
+    checkpoint_entries: bool = False,
+    cache_transitions: bool = False,
+    strict_gate_gradients: bool = False,
 ):
     T = sum(lengths)
     assert T % world_size == 0, f"T={T} must be divisible by world_size={world_size}"
@@ -292,6 +298,8 @@ def _run_chunk(
         cu_seqlens=cu_seqlens_global,
         group=dist.group.WORLD,
         layout=layout,
+        summary_exchange=summary_exchange,
+        cache_transitions=cache_transitions,
         **({'use_tf32x3_affine_chain': use_tf32x3_affine_chain} if use_tf32x3_affine_chain is not None else {}),
     )
 
@@ -309,24 +317,28 @@ def _run_chunk(
 
     dist.barrier()
 
-    o_local, _ = chunk_kda(
-        q=q_local,
-        k=k_local,
-        v=v_local,
-        g=g_local,
-        beta=beta_local,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=use_gate_in_kernel,
-        safe_gate=safe_gate,
-        lower_bound=lower_bound,
-        disable_recompute=disable_recompute,
-        state_v_first=state_v_first,
-        cp_context=context,
-        A_log=A_log_global[:H].contiguous() if use_gate_in_kernel else None,
-        dt_bias=dt_bias_global if use_gate_in_kernel else None,
-    )
+    with check_summary_routes(context):
+        run_core = chunk_kda
+        if checkpoint_entries:
+            run_core = partial(checkpoint, run_core, use_reentrant=False, context_fn=cp_recompute_context_fn)
+        o_local, _ = run_core(
+            q=q_local,
+            k=k_local,
+            v=v_local,
+            g=g_local,
+            beta=beta_local,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=use_gate_in_kernel,
+            safe_gate=safe_gate,
+            lower_bound=lower_bound,
+            disable_recompute=disable_recompute,
+            state_v_first=state_v_first,
+            cp_context=context,
+            A_log=A_log_global[:H].contiguous() if use_gate_in_kernel else None,
+            dt_bias=dt_bias_global if use_gate_in_kernel else None,
+        )
 
-    o_local.backward(do_local)
+        o_local.backward(do_local)
 
     o_cp_global = gather_global(o_local, world_size=world_size, layout=layout)
     dq_cp_global = gather_global(q_local.grad, world_size=world_size, layout=layout)
@@ -342,8 +354,8 @@ def _run_chunk(
         assert_close("dq", ref_dq, dq_cp_global, ratio=8e-3, warning=False)
         assert_close("dk", ref_dk, dk_cp_global, ratio=8e-3, warning=False)
         assert_close("dv", ref_dv, dv_cp_global, ratio=8e-3, warning=False)
-        assert_close("dg", ref_dg, dg_cp_global, ratio=8e-3, warning=True)
-        assert_close("db", ref_db, db_cp_global, ratio=8e-3, warning=True)
+        assert_close("dg", ref_dg, dg_cp_global, ratio=8e-3, warning=not strict_gate_gradients)
+        assert_close("db", ref_db, db_cp_global, ratio=8e-3, warning=not strict_gate_gradients)
 
 
 @pytest.mark.parametrize(
@@ -398,4 +410,19 @@ def test_chunk(
         state_v_first=state_v_first,
         use_tf32x3_affine_chain=use_tf32x3_affine_chain,
         layout=layout,
+    )
+
+
+@pytest.mark.parametrize(
+    ('world_size', 'lengths', 'summary_exchange', 'cache_transitions'),
+    [
+        pytest.param(2, [4097, 4095], 'alltoallv', False, id='sparse-replay'),
+        pytest.param(4, [16384], 'all_gather', True, id='cached-replay'),
+    ],
+)
+def test_chunk_summary_options(run_distributed, world_size, lengths, summary_exchange, cache_transitions):
+    run_distributed(
+        worker=_run_chunk, world_size=world_size, H=1, D=128, lengths=lengths,
+        dtype=torch.bfloat16, state_v_first=True, summary_exchange=summary_exchange,
+        checkpoint_entries=True, cache_transitions=cache_transitions, strict_gate_gradients=True,
     )

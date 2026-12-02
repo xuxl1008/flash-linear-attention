@@ -19,6 +19,7 @@ from .context import (
     FLACPContext,
     build_cp_context,
 )
+from .recompute import cp_recompute_context_fn
 
 __all__ = [
     "FLACPContext",
@@ -27,6 +28,7 @@ __all__ = [
     "build_cp_context",
     "conv_cp_send_recv_bwd",
     "conv_cp_send_recv_fwd",
+    "cp_recompute_context_fn",
     "send_recv_bwd",
     "send_recv_fwd",
 ]

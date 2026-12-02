@@ -26,17 +26,25 @@ def chunk_cp_merge_state(
     BK: tl.constexpr,
     BV: tl.constexpr,
     STATE_V_FIRST: tl.constexpr,
+    m=None,
+    SEPARATE_M: tl.constexpr = False,
 ):
     """Apply one [h_local | M] summary to a boundary state.
 
     K-first states use M @ h + h_local; V-first states use h @ M.T + h_local.T.
-    The summary itself always keeps the [K, V+K] layout.
+    By default the summary keeps the [K, V+K] layout. SEPARATE_M reads
+    compact backward G and a separate forward M, applying M transpose.
     """
     m_k, m_v = o_k < K, o_v < V
-    p_h_local = hm + o_k[:, None] * (V + K) + o_v[None, :]
+    row_stride: tl.constexpr = V if SEPARATE_M else V + K
+    p_h_local = hm + o_k[:, None] * row_stride + o_v[None, :]
     b_h_local = tl.load(p_h_local, mask=m_k[:, None] & m_v[None, :], other=0.).to(tl.float32)
     if BK <= 128:
-        p_m = hm + V + o_k[:, None] * (V + K) + o_k[None, :]
+        if SEPARATE_M:
+            # The separate input is forward M; backward applies its transpose.
+            p_m = m + o_k[:, None] + o_k[None, :] * K
+        else:
+            p_m = hm + V + o_k[:, None] * (V + K) + o_k[None, :]
         b_m = tl.load(p_m, mask=m_k[:, None] & m_k[None, :], other=0.).to(tl.float32)
         if STATE_V_FIRST:
             b_h = tl.dot(b_h.to(tl.float32), tl.trans(b_m), input_precision=CP_DOT_PRECISION)
@@ -48,7 +56,10 @@ def chunk_cp_merge_state(
         for i_k in tl.static_range(BK // 128):
             # pair M's reduction columns with the same key rows of the incoming state
             o_r = i_k * 128 + tl.arange(0, 128)
-            p_m = hm + V + o_k[:, None] * (V + K) + o_r[None, :]
+            if SEPARATE_M:
+                p_m = m + o_k[:, None] + o_r[None, :] * K
+            else:
+                p_m = hm + V + o_k[:, None] * (V + K) + o_r[None, :]
             b_m = tl.load(p_m, mask=m_k[:, None] & (o_r < K)[None, :], other=0.).to(tl.float32)
             if STATE_V_FIRST:
                 b_hk = tl.gather(b_h, tl.broadcast_to(o_r[None, :], (BV, 128)), axis=1)
@@ -106,6 +117,8 @@ def chunk_cp_fwd_bwd_kernel_merge(
     USE_H_SEQ_IDX: tl.constexpr,
     STATE_V_FIRST: tl.constexpr = False,
     NUM_RANKS_ON_DEVICE: tl.constexpr = False,
+    cached_m=None,
+    CACHED_M: tl.constexpr = False,
 ):
     """Merge affine summaries across ranks or intra-card subsequences.
 
@@ -185,8 +198,9 @@ def chunk_cp_fwd_bwd_kernel_merge(
         else:
             NR = num_ranks.to(tl.int64)
         h += i_h * K * V
-        ag_hm += i_h * K * (K + V)
-        stride_hm = HV * K * (K + V)
+        row_stride: tl.constexpr = V if CACHED_M else K + V
+        ag_hm += i_h * K * row_stride
+        stride_hm = HV * K * row_stride
         if STATE_V_FIRST:
             b_h = tl.zeros([BV, BK], dtype=tl.float32)
         else:
@@ -197,6 +211,7 @@ def chunk_cp_fwd_bwd_kernel_merge(
                 i_r = rank - NR + i_s
             else:
                 i_r = rank + NR - i_s
+            p_m = cached_m + ((i_r - rank - 1) * HV + i_h) * K * K if CACHED_M else None
             b_h = chunk_cp_merge_state(
                 hm=ag_hm + i_r * stride_hm,
                 b_h=b_h,
@@ -207,6 +222,8 @@ def chunk_cp_fwd_bwd_kernel_merge(
                 BK=BK,
                 BV=BV,
                 STATE_V_FIRST=STATE_V_FIRST,
+                m=p_m,
+                SEPARATE_M=CACHED_M,
             )
         if STATE_V_FIRST:
             p_h = h + o_v[:, None] * K + o_k[None, :]
@@ -226,11 +243,19 @@ def chunk_cp_merge(
     forward: bool = True,
     h_seq_idx: torch.Tensor | None = None,
     use_graph: bool = False,
+    cached_transitions: torch.Tensor | None = None,
 ) -> None:
     """Merge gathered affine summaries into a rank's boundary state."""
     _check_cp_device(h.device)
     _, HV, K, VK = ag_hm.shape
-    V = VK - K
+    V = VK - K if cached_transitions is None else VK
+    if cached_transitions is not None:
+        if forward or use_graph or h_seq_idx is not None:
+            raise ValueError("Cached transitions require an eager backward merge.")
+        if (cached_transitions.shape != (num_ranks, HV, K, K) or
+                not cached_transitions.is_contiguous() or
+                cached_transitions.dtype != ag_hm.dtype or cached_transitions.device != ag_hm.device):
+            raise ValueError("Cached transitions must be contiguous successor maps matching the G input.")
     BK = triton.next_power_of_2(K)
 
     def grid(meta):
@@ -255,4 +280,6 @@ def chunk_cp_merge(
         N=0,
         STATE_V_FIRST=state_v_first,
         NUM_RANKS_ON_DEVICE=use_graph,
+        cached_m=cached_transitions,
+        CACHED_M=cached_transitions is not None,
     )
