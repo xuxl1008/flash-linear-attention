@@ -40,6 +40,7 @@ def chunk_kda_fwd(
     cp_context: FLACPContext | None = None,
     use_graph: bool = False,
     chunk_offsets: torch.LongTensor | None = None,
+    return_cp_transitions: bool = False,
 ):
     g = chunk_gate_cumsum_fwd(
         g=g,
@@ -70,8 +71,10 @@ def chunk_kda_fwd(
         use_graph=use_graph,
     )
 
+    cp_transitions = None
     if cp_context is not None:
-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+        cache_transitions = return_cp_transitions and cp_context.cache_transitions
+        entry = chunk_gated_delta_rule_fwd_h_pre_process(
             k=kg,
             w=w,
             u=u,
@@ -82,7 +85,9 @@ def chunk_kda_fwd(
             chunk_size=chunk_size,
             state_v_first=state_v_first,
             use_graph=use_graph,
+            return_transitions=cache_transitions,
         )
+        initial_state, cp_transitions = entry if cache_transitions else (entry, None)
 
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=kg,
@@ -126,4 +131,5 @@ def chunk_kda_fwd(
             h = None
         if use_gate_in_kernel:
             g = None
-    return o, final_state, g, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state
+    result = o, final_state, g, Aqk, Akk, w, u, qg, kg, v_new, h, initial_state
+    return (*result, cp_transitions) if return_cp_transitions else result
